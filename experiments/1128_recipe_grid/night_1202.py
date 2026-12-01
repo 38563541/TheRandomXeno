@@ -28,6 +28,7 @@ import numpy as np
 import torch
 
 import run_grid as R
+from publish_1202 import publish
 from run_grid import COMMON, ITERS, LOGS, NOTES, REPO, Z, event, now, resources, save_state, sh, train_log
 
 NC = os.path.join(R.H("~/trx_data/checkpoints"), "1128_recipe")
@@ -98,9 +99,44 @@ def popen(cmd, out):
     return subprocess.Popen(cmd, cwd=REPO, stdout=open(out, "w"), stderr=subprocess.STDOUT, start_new_session=True)
 
 
+class Adopted:
+    """接手前一個 driver 啟動、還在跑的 run.py（不是自己的子行程，拿不到 exit code；成敗由輸出檔案判斷）。"""
+    def __init__(self, pid):
+        self.pid, self.returncode = pid, None
+
+    def poll(self):
+        try:
+            if open(f"/proc/{self.pid}/stat").read().rsplit(")", 1)[1].split()[0] != "Z":
+                return None
+        except OSError:
+            pass
+        self.returncode = 0
+        return 0
+
+    def wait(self):
+        while self.poll() is None:
+            time.sleep(1)
+
+
+def find_running(n):
+    """-c <NC>/<n> 的 run.py 主行程（session leader：pid == pgid）；沒有回傳 None"""
+    for l in sh("ps", "-eo", "pid,pgid,args").splitlines():
+        f = l.split(None, 2)
+        if len(f) == 3 and f[0] == f[1] and " run.py " in f[2] and (f[2] + " ").count(f" -c {os.path.join(NC, n)} "):
+            return int(f[0])
+    return None
+
+
 def train(st, cond, seed):
     n = gname(cond, seed)
     rec = st["groups"].setdefault(n, {"cond": cond, "seed": seed, "attempts": [], "status": None})
+    pid = find_running(n) if rec["attempts"] and "train_s" not in rec["attempts"][-1] else None
+    if pid:
+        a = rec["attempts"][-1]
+        t0 = time.mktime(time.strptime(a["before"]["time"], "%Y-%m-%d %H:%M:%S"))
+        a["adopted_pid"] = pid
+        ev(st, f"接手正在跑的 {n}（pid {pid}）")
+        return watch(st, n, rec, a, Adopted(pid), t0)
     R.wait_gpu(R.load_state())
     R.guard_code()
     k = len(rec["attempts"]) + 1
@@ -109,7 +145,10 @@ def train(st, cond, seed):
     cmd = [sys.executable, "-u", "run.py", *COMMON, *TRAIN, *gextra(cond, seed), "-c", os.path.join(NC, n)]
     a["cmd"], t0 = " ".join(cmd), time.time()
     ev(st, f"START {n} try{k}")
-    p = popen(cmd, a["stdout"])
+    return watch(st, n, rec, a, popen(cmd, a["stdout"]), t0)
+
+
+def watch(st, n, rec, a, p, t0):
     run_dir, why, peak = None, None, 0
     while p.poll() is None:
         time.sleep(20)
@@ -131,7 +170,8 @@ def train(st, cond, seed):
     if why:
         rec["status"] = why
         return rec
-    if p.returncode != 0 or not run_dir or len(vals(run_dir)) != 10:
+    if p.returncode != 0 or not run_dir or len(vals(run_dir)) != 10 \
+            or not os.path.exists(os.path.join(run_dir, "fully_trained.pt")):
         a["tail"] = open(a["stdout"]).read().splitlines()[-30:]
         m = re.search(r"non-finite loss at iteration (\d+)", open(a["stdout"]).read())
         rec["status"] = "diverged" if m and int(m.group(1)) <= 2000 else "failed"
@@ -333,8 +373,21 @@ def _report(st):
     open(p, "w").write(s)
 
 
+def push(st, tail=""):
+    k = sum(r["status"] == "ok" for r in st["groups"].values())
+    bad = sum(r["status"] in ("failed", "diverged", "timeout") for r in st["groups"].values())
+    ok = publish(f"夜間自動更新，已完成 {k} 組" + (f"，另 {bad} 組失敗／發散／逾時" if bad else "") + tail)
+    ev(st, "報告已推到 GitHub" if ok else "報告推送失敗（已記錄，下一組結束時再試）")
+
+
 def main():
     st = load()
+    for n, r in st["groups"].items():          # 前一個 driver 停在訓練完、純評估之前
+        if r["status"] == "trained":
+            pure_test(st, r["cond"], r["seed"])
+            r["status"], r["end"] = "ok", now()
+            report(st)
+            push(st)
     ev(st, f"夜間 driver 啟動 HEAD={sh('git', 'rev-parse', 'HEAD')}")
     while True:
         j = next_job(st)
@@ -349,8 +402,10 @@ def main():
         report(st)
         run_group(st, *j)
         report(st)
+        push(st)
     ev(st, "夜間 driver 結束")
     report(st)
+    push(st, "，driver 已結束")
 
 
 if __name__ == "__main__":
