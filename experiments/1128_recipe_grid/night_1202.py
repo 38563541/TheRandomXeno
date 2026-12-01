@@ -211,8 +211,9 @@ def est(st):
 
 
 def next_job(st):
+    started = {n for n, r in st["groups"].items() if r["status"]}     # 中途中斷（status None）視為未開始
     for c in CONDS:
-        if gname(c, 42) not in st["groups"]:
+        if gname(c, 42) not in started:
             return c, 42
     cand = []
     for c in CONDS:
@@ -220,7 +221,7 @@ def next_job(st):
         if 42 not in d:
             continue
         m = float(np.mean(list(d.values())))
-        todo = [s for s in (43, 44) if gname(c, s) not in st["groups"]]
+        todo = [s for s in (43, 44) if gname(c, s) not in started]
         if todo and rule(m) != "較差":
             cand.append((c, len(d), m, todo[0]))
     better = [x for x in cand if rule(x[2]) == "可能較好"]
@@ -256,6 +257,14 @@ def temps():
 
 
 def report(st):
+    try:
+        _report(st)
+    except Exception:               # 報告出錯不能讓訓練停掉
+        import traceback
+        traceback.print_exc()
+
+
+def _report(st):
     L = ["# 1202 階段結論（由 night_1202.py 自動產生；最後更新 %s）" % now(), "", "## 1. 結論（Q1–Q3）", ""]
 
     def line(c, label):
@@ -270,12 +279,12 @@ def report(st):
     L += ["- **Q1 輔助 loss**：" + line("aux2.5", "aux 2.5"), "  " + line("aux7.5", "aux 7.5"),
           "- **Q2 學習率 1e-4**：" + line("lr1e-4", "lr 1e-4"),
           "- **Q3 可學溫度**：有持續改變。初始 10；cos 3e-4 三個 seed 第 1000／5000／10000 步約 13.4／22.5／24.8，"
-          "cos 1e-3 約 15.9／28.8／32.8。三個時間點都已完成的組全部單調上升，讀自 log，沒有訓練新組。",
+          "cos 1e-3 約 15.9／28.8／32.8。開跑前已完成的 cosine 組，這三個時間點全部單調上升；讀自 log，沒有為此訓練新組。",
           "", "（判斷規則：同 seed 最高 val 差 >= +1.0 pp 可能較好；<= −1.0 較差；其間看不出差別。只有 1 個 seed 一律為初步。）", ""]
     L += ["## 2. 這一輪跑了哪些組", "", "| 組 | 狀態 | 最高 val（步） | 訓練時間 | 純評估時間 | 顯存峰值 |", "|---|---|---|---|---|---|"]
     for n, r in st["groups"].items():
-        a = r["attempts"][-1]
-        L.append(f"| {n} | {r['status']} | " + (f"{r['best_val']:.2f}（{r['best_iter']}）" if "best_val" in r else "") +
+        a = r["attempts"][-1] if r["attempts"] else {}
+        L.append(f"| {n} | {r['status'] or '進行中'} | " + (f"{r['best_val']:.2f}（{r['best_iter']}）" if "best_val" in r else "") +
                  f" | {a.get('train_s', '')} s | {r.get('eval_s', '')} s | {a.get('gpu_peak_used_mib', '')} MiB |")
     L += ["", "待做（時間不夠或依規則未跑）：" + (("；".join(st["todo"])) if st["todo"] else "（無）"), ""]
     L += ["## 3. 各組結果與同 seed 配對（test 只供參考，不參與判斷）", "",
