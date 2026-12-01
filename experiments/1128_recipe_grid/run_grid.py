@@ -101,9 +101,9 @@ def resources():
 
 def guard_code():
     """程式本體必須和 513264f 相同（只允許 experiments/1128_recipe_grid/ 有差異）。"""
-    d = sh("git", "diff", "--name-only", BASE_COMMIT)
+    d = sh("git", "-c", "core.quotepath=off", "diff", "--name-only", BASE_COMMIT)
     bad = [f for f in d.splitlines() if not f.startswith("experiments/1128_recipe_grid/")]
-    new = sh("git", "ls-files", "--others", "--exclude-standard", "--", "*.py", "*.yaml")
+    new = sh("git", "-c", "core.quotepath=off", "ls-files", "--others", "--exclude-standard", "--", "*.py", "*.yaml")
     bad += [f for f in new.splitlines() if not f.startswith("experiments/1128_recipe_grid/")]
     if bad:
         raise SystemExit(f"[ABORT] 程式本體和 513264f 不同：{bad}")
