@@ -247,10 +247,9 @@ class CNN_TRX(nn.Module):
         _head = getattr(args, "head", "set") or "set"
         assert _head in ("set", "prototype"), f"Unknown head={_head!r}"
         if _head == "prototype":
+            # 1202：distance 對 prototype 頭生效（sqeuclid＝原版、sqeuclid_over_d、cosine）；不支援的值在
+            # TemporalCrossTransformer.__init__ 直接報錯。
             from models.trx_original import TemporalCrossTransformer
-            if (getattr(args, "distance", "sqeuclid") or "sqeuclid") != "sqeuclid":
-                print(f"[WARN] head=prototype 用原版 TRX 自己的距離（平方距離 ÷ tuple 數），"
-                      f"distance={args.distance} 不作用", flush=True)
             print("[INFO] head=prototype：TemporalCrossTransformer(temporal_set_size=2)", flush=True)
             self.transformers = nn.ModuleList([TemporalCrossTransformer(args, temporal_set_size=2)])
         else:

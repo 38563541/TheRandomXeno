@@ -16,6 +16,28 @@ from itertools import combinations
 from torch.autograd import Variable
 
 
+PROTO_DISTANCES = ("sqeuclid", "sqeuclid_over_d", "cosine")
+
+
+def prototype_distance(q_vs, proto, distance):
+    """
+    1202：query tuple value 與它的 query-specific prototype 的距離，對 tuple 平均。
+      q_vs, proto : (nq, T, d)   → (nq,)
+      sqeuclid        : mean_t ||v_t − p_t||²          （= 原版 ||v − p||_F² ÷ T；forward 裡原版走自己那三行）
+      sqeuclid_over_d : mean_t ||v_t − p_t||² / d
+      cosine          : mean_t (1 − cos(v_t, p_t))，兩邊先 L2 正規化（和 matching.mean_hausdorff.pairwise_distance 同一種寫法），值域 [0, 2]
+    """
+    if distance == "sqeuclid":
+        return torch.div(torch.norm(q_vs - proto, dim=[-2, -1]) ** 2, q_vs.shape[-2])
+    if distance == "sqeuclid_over_d":
+        return torch.div(torch.norm(q_vs - proto, dim=[-2, -1]) ** 2, q_vs.shape[-2] * q_vs.shape[-1])
+    if distance == "cosine":
+        a = torch.nn.functional.normalize(q_vs, dim=-1)
+        b = torch.nn.functional.normalize(proto, dim=-1)
+        return (1.0 - (a * b).sum(dim=-1)).clamp(min=0.0, max=2.0).mean(dim=-1)
+    raise ValueError(f"prototype_distance: 不支援 distance={distance!r}（可用 {PROTO_DISTANCES}）")
+
+
 class PositionalEncoding(nn.Module):
     "Implement the PE function."
     def __init__(self, d_model, dropout, max_len=5000, pe_scale_factor=0.1):
@@ -65,6 +87,15 @@ class TemporalCrossTransformer(nn.Module):
         frame_combinations = combinations(frame_idxs, temporal_set_size)
         self.tuples = [torch.tensor(comb) for comb in frame_combinations]   # 1126：不寫死 .cuda()，forward 時跟著輸入的 device
         self.tuples_len = len(self.tuples)
+
+        # 1202：query value 與 query-specific prototype 之間的距離。
+        #   sqeuclid（預設）       ：原版 TRX，||v − p||_F² ÷ tuple 數（= 對 tuple 平均的平方 L2）
+        #   sqeuclid_over_d        ：上式再 ÷ 特徵維度 d
+        #   cosine                 ：每個 tuple 算 1 − cos(v_t, p_t)，再對 tuple 取平均；值域 [0, 2]
+        self.distance = getattr(self.args, "distance", "sqeuclid") or "sqeuclid"
+        if self.distance not in PROTO_DISTANCES:
+            raise ValueError(f"TemporalCrossTransformer: 不支援 distance={self.distance!r}（可用 {PROTO_DISTANCES}）")
+        print(f"[INFO] prototype distance={self.distance}", flush=True)
 
     def forward(self, support_set, support_labels, queries):
         n_queries = queries.shape[0]
@@ -122,9 +153,12 @@ class TemporalCrossTransformer(nn.Module):
             query_prototype = torch.sum(query_prototype, dim=1)   # (nq, T, d)
 
             # calculate distances from queries to query-specific class prototypes
-            diff = mh_queries_vs - query_prototype
-            norm_sq = torch.norm(diff, dim=[-2, -1]) ** 2
-            distance = torch.div(norm_sq, self.tuples_len)
+            if self.distance == "sqeuclid":       # 原版 TRX（這三行和修改前完全相同）
+                diff = mh_queries_vs - query_prototype
+                norm_sq = torch.norm(diff, dim=[-2, -1]) ** 2
+                distance = torch.div(norm_sq, self.tuples_len)
+            else:
+                distance = prototype_distance(mh_queries_vs, query_prototype, self.distance)
 
             # multiply by -1 to get logits
             distance = distance * -1
