@@ -23,6 +23,11 @@ def main():
 class Learner:
     def __init__(self):
         self.args = self.parse_command_line()
+        if self.args.seed is not None:  # 1202
+            random.seed(self.args.seed)
+            np.random.seed(self.args.seed)
+            torch.manual_seed(self.args.seed)
+            torch.cuda.manual_seed_all(self.args.seed)
 
         self.checkpoint_dir, self.logfile, self.checkpoint_path_validation, self.checkpoint_path_final \
             = get_log_files(self.args.checkpoint_dir, self.args.resume_from_checkpoint, False)
@@ -99,7 +104,8 @@ class Learner:
         parser.add_argument("--save_freq", type=int, default=5000, help="Number of iterations between checkpoint saves.")
         parser.add_argument("--img_size", type=int, default=224, help="Input image size to the CNN after cropping.")
         parser.add_argument('--temp_set', nargs='+', type=int, help='cardinalities e.g. 2,3 is pairs and triples', default=[2,3])
-        parser.add_argument("--scratch", choices=["bc", "bp"], default="bp", help="directory containing dataset, splits, and checkpoint saves.")
+        parser.add_argument("--scratch", choices=["bc", "bp", "local"], default="bp", help="directory containing dataset, splits, and checkpoint saves. 1202: 'local' = ~/trx_data/baseline_1202, 1 GPU, 3 workers.")
+        parser.add_argument("--seed", type=int, default=None, help="1202: seed python/numpy/torch RNGs. Default None = no seeding (upstream behaviour).")
         parser.add_argument("--num_gpus", type=int, default=1, help="Number of GPUs to split the ResNet over")
         parser.add_argument("--debug_loader", default=False, action="store_true", help="Load 1 vid per class for debugging")
         parser.add_argument("--split", type=int, default=7, help="Dataset split.")
@@ -115,7 +121,12 @@ class Learner:
             # this is low becuase of RAM constraints for the data loader
             args.num_workers = 3
             args.scratch = "/work/tp8961"
-        
+        elif args.scratch == "local":
+            # 1202: same as "bp" except the path and 1 GPU (we have one 12 GB card)
+            args.num_gpus = 1
+            args.num_workers = 3
+            args.scratch = os.path.expanduser("~/trx_data/baseline_1202")
+
         if args.checkpoint_dir == None:
             print("need to specify a checkpoint dir")
             exit(1)

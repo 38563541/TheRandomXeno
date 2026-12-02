@@ -6,7 +6,8 @@ import math
 from itertools import combinations 
 
 from torch.autograd import Variable
-from torch.utils.checkpoint import checkpoint_sequential
+from torch.utils.checkpoint import checkpoint
+import contextlib
 
 import torchvision.models as models
 
@@ -162,7 +163,7 @@ class CNN_TRX(nn.Module):
 
         self.transformers = nn.ModuleList([TemporalCrossTransformer(args, s) for s in args.temp_set])
 
-        # 1202 --grad_ckpt (default off): gradient checkpointing of the ResNet only, to fit RN50 in 12 GB.
+        # 1202 --grad_ckpt (default off): gradient checkpointing of the ResNet only (8 segments), to fit RN50 in 12 GB.
         self.grad_ckpt = getattr(self.args, "grad_ckpt", False)
         self.ckpt_segments = 8
         self.ckpt_calls = 0  # plain int (not a buffer): counts forwards that took the checkpoint branch
@@ -183,25 +184,51 @@ class CNN_TRX(nn.Module):
             else:
                 blocks.append(m)
         object.__setattr__(self, "_ckpt_blocks", blocks)
-        # BNs inside checkpointed segments run forward twice per step (forward + recompute in backward).
-        # Two updates with momentum m equal one update with 0.1 iff (1-m)^2 = 0.9.
-        # torch's checkpoint_sequential does NOT checkpoint the last segment, so mirror its indexing exactly.
-        seg = len(blocks) // self.ckpt_segments
-        n_ckpt = seg * (self.ckpt_segments - 1)
-        self.ckpt_bn_momentum = 1.0 - math.sqrt(1.0 - 0.1)
-        self.ckpt_bn_names = []
-        names = {id(mod): n for n, mod in self.resnet.named_modules()}
-        for b in blocks[:n_ckpt]:
-            for m in b.modules():
-                if isinstance(m, nn.BatchNorm2d):
-                    m.momentum = self.ckpt_bn_momentum
-                    self.ckpt_bn_names.append(names[id(m)])
+        # BN running stats: momentum stays 0.1 (upstream). Checkpointed segments re-run their forward during
+        # backward; TRX calls the backbone twice per step (support, query), so recompute happens in the order
+        # support, query, recompute(query), recompute(support) and no momentum rescaling can be exact.
+        # Instead, during recompute only, BN momentum is set to 0: running <- 1.0*running + 0*batch (bit-exact no-op).
+        # (num_batches_tracked still increments on recompute; it is unused when momentum is not None.)
+        self._ckpt_bns = [m for m in self.resnet.modules() if isinstance(m, nn.BatchNorm2d)]
+        self.ckpt_recomputes = 0  # plain int: counts recompute passes (for verification)
+
+    @contextlib.contextmanager
+    def _bn_frozen(self):
+        self.ckpt_recomputes += 1
+        old = [m.momentum for m in self._ckpt_bns]
+        for m in self._ckpt_bns:
+            m.momentum = 0.0
+        try:
+            yield
+        finally:
+            for m, o in zip(self._ckpt_bns, old):
+                m.momentum = o
+
+    def _ckpt_context(self):
+        return contextlib.nullcontext(), self._bn_frozen()
 
     def _backbone(self, x):
-        if self.grad_ckpt and self.training and torch.is_grad_enabled():
-            self.ckpt_calls += 1
-            return checkpoint_sequential(self._ckpt_blocks, self.ckpt_segments, x, use_reentrant=False)
-        return self.resnet(x)
+        if not (self.grad_ckpt and self.training and torch.is_grad_enabled()):
+            return self.resnet(x)
+        self.ckpt_calls += 1
+        # same segmentation as torch.utils.checkpoint.checkpoint_sequential(blocks, 8, x, use_reentrant=False):
+        # first segments-1 chunks checkpointed, last chunk run normally. Written out because checkpoint_sequential
+        # does not forward context_fn.
+        blocks, segments = self._ckpt_blocks, self.ckpt_segments
+        seg = len(blocks) // segments
+
+        def run(start, end):
+            def f(inp):
+                for j in range(start, end + 1):
+                    inp = blocks[j](inp)
+                return inp
+            return f
+
+        end = -1
+        for start in range(0, seg * (segments - 1), seg):
+            end = start + seg - 1
+            x = checkpoint(run(start, end), x, use_reentrant=False, context_fn=self._ckpt_context)
+        return run(end + 1, len(blocks) - 1)(x)
 
     def forward(self, context_images, context_labels, target_images):
 

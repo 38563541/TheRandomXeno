@@ -46,11 +46,8 @@ if cli.double:
     m_off.double(); m_on.double()
 init_sd = copy.deepcopy(m_off.state_dict())
 
-print(f"checkpointed blocks: {len(m_on._ckpt_blocks)} flat modules, segments={m_on.ckpt_segments}, "
-      f"BN momentum {m_on.ckpt_bn_momentum:.6f} on {len(m_on.ckpt_bn_names)} BNs: first={m_on.ckpt_bn_names[0]} last={m_on.ckpt_bn_names[-1]}")
-all_bn = [n for n, m in m_on.resnet.named_modules() if isinstance(m, nn.BatchNorm2d)]
-print(f"BNs left at momentum 0.1 (last, non-checkpointed segment): {len(all_bn) - len(m_on.ckpt_bn_names)} "
-      f"(e.g. {[n for n in all_bn if n not in m_on.ckpt_bn_names][:2]})")
+print(f"checkpointed blocks: {len(m_on._ckpt_blocks)} flat modules, segments={m_on.ckpt_segments}; "
+      f"BN momenta on-model: {sorted({m.momentum for m in m_on._ckpt_bns})} ({len(m_on._ckpt_bns)} BNs)")
 print(f"ReLU inplace in on-model: {sorted({m.inplace for m in m_on.resnet.modules() if isinstance(m, nn.ReLU)})}; "
       f"off-model: {sorted({m.inplace for m in m_off.resnet.modules() if isinstance(m, nn.ReLU)})}")
 
@@ -71,7 +68,7 @@ def step(model):
     conv1_calls = [0]
     h = model.resnet[0].register_forward_hook(lambda *_: conv1_calls.__setitem__(0, conv1_calls[0] + 1))
     model.zero_grad(set_to_none=True)
-    model.ckpt_calls = 0
+    model.ckpt_calls = 0; model.ckpt_recomputes = 0
     torch.cuda.reset_peak_memory_stats()
     seed(123)
     logits = model(sup, sup_lab, tgt)["logits"]
@@ -81,7 +78,9 @@ def step(model):
     grads = {n: (None if q.grad is None else q.grad.detach().clone()) for n, q in model.named_parameters()}
     bn = {n: (m.running_mean.clone(), m.running_var.clone(), int(m.num_batches_tracked))
           for n, m in model.resnet.named_modules() if isinstance(m, nn.BatchNorm2d)}
+    moms = sorted({m.momentum for m in model.resnet.modules() if isinstance(m, nn.BatchNorm2d)})
     return dict(logits=logits.detach().clone(), loss=L.item(), grads=grads, bn=bn, ckpt_calls=model.ckpt_calls,
+                recomputes=model.ckpt_recomputes, moms=moms,
                 conv1_calls=conv1_calls[0], peak=torch.cuda.max_memory_allocated() / 2**30)
 
 
@@ -123,18 +122,36 @@ bw, bwn, nbt = 0.0, None, []
 for n in r_off["bn"]:
     mo, vo, to = r_off["bn"][n]; mn, vn, tn = r_on["bn"][n]
     dd = max((mo - mn).abs().max().item(), (vo - vn).abs().max().item())
-    rel = max(((mo - mn).abs() / mo.abs().clamp_min(1e-30)).max().item(), ((vo - vn).abs() / vo.abs().clamp_min(1e-30)).max().item())
-    ulp = max(((mo - mn).abs() / (torch.finfo(mo.dtype).eps * mo.abs().clamp_min(1e-30))).max().item(), ((vo - vn).abs() / (torch.finfo(vo.dtype).eps * vo.abs())).max().item())
-    bnrel = max(bnrel, rel) if 'bnrel' in dir() else rel
-    bnulp = max(bnulp, ulp) if 'bnulp' in dir() else ulp
     if dd > bw: bw, bwn = dd, n
     if to != tn: nbt.append((n, to, tn))
-res["G4"] = (bw <= 1e-6, f"{len(r_off['bn'])} BNs running_mean/var max|on-off|={bw:.3e} (at {bwn}); "
-                         f"max relative diff={bnrel:.3e}, max diff in units of eps*|value|={bnulp:.2f} (dtype={mo.dtype}); "
-                         f"num_batches_tracked differs on {len(nbt)} BNs (e.g. {nbt[:1]}; unused since momentum is set)")
-res["G5"] = (r_on["ckpt_calls"] == 2 and r_off["ckpt_calls"] == 0 and r_on["conv1_calls"] == 4 and r_off["conv1_calls"] == 2,
-             f"checkpoint-branch counter on={r_on['ckpt_calls']} off={r_off['ckpt_calls']}; conv1 forward calls "
-             f"on={r_on['conv1_calls']} (2 fwd + 2 recompute) off={r_off['conv1_calls']}")
+nbt_vals = sorted({(t, u) for _, t, u in nbt})
+res["G4"] = (bw <= 1e-6, f"{len(r_off['bn'])} BNs running_mean/var max|on-off|={bw:.3e}"
+                         f"{'' if bwn is None else ' (at ' + bwn + ')'}; num_batches_tracked differs on {len(nbt)}/{len(r_off['bn'])} BNs, "
+                         f"(off, on) values={nbt_vals} (recompute increments it; unused because momentum is not None)")
+res["G4b"] = (r_on["moms"] == [0.1] and r_off["moms"] == [0.1],
+              f"BN momentum after the step: on={r_on['moms']} off={r_off['moms']} (restored after recompute)")
+res["G5"] = (r_on["ckpt_calls"] == 2 and r_off["ckpt_calls"] == 0 and r_on["conv1_calls"] == 4 and r_off["conv1_calls"] == 2
+             and r_on["recomputes"] > 0 and r_off["recomputes"] == 0,
+             f"checkpoint-branch counter on={r_on['ckpt_calls']} off={r_off['ckpt_calls']}; recompute(BN-frozen) passes "
+             f"on={r_on['recomputes']} off={r_off['recomputes']}; conv1 forward calls on={r_on['conv1_calls']} (2 fwd + 2 recompute) off={r_off['conv1_calls']}")
+# eval mode: same weights and (per G4) same BN stats -> outputs must be bit-identical
+m_on.eval(); m_off.eval()
+with torch.no_grad():
+    seed(7); e_on = m_on(sup, sup_lab, tgt)["logits"]; seed(7); e_off = m_off(sup, sup_lab, tgt)["logits"]
+res["G8"] = (torch.equal(e_on, e_off), f"eval() + no_grad logits bit-identical={torch.equal(e_on, e_off)} max|d|={(e_on - e_off).abs().max().item():.3e}; "
+             f"checkpoint branch in eval: {m_on.ckpt_calls - r_on['ckpt_calls']} calls")
+m_on.train(); m_off.train()
+# multi-step: 3 tasks with SGD(lr=0.001) steps from identical state
+m_off.load_state_dict(init_sd); m_on.load_state_dict(init_sd)
+o_off = torch.optim.SGD(m_off.parameters(), lr=0.001); o_on = torch.optim.SGD(m_on.parameters(), lr=0.001)
+for i in range(3):
+    for m, o in ((m_off, o_off), (m_on, o_on)):
+        o.zero_grad(set_to_none=True); seed(1000 + i)
+        perm_i = torch.randperm(tgt.shape[0], generator=torch.Generator().manual_seed(i)).to(dev)
+        (trx_loss(m(sup, sup_lab, tgt[perm_i])["logits"], tgt_lab, dev) / 16).backward(); o.step()
+sd_on, sd_off = m_on.state_dict(), m_off.state_dict()
+worst = max(((sd_on[k].float() - sd_off[k].float()).abs().max().item(), k) for k in sd_off if "num_batches_tracked" not in k)
+res["G9"] = (worst[0] <= 1e-6, f"after 3 SGD steps: max|on-off| over all params+BN buffers={worst[0]:.3e} (at {worst[1]})")
 k_on, k_off = list(m_on.state_dict().keys()), list(m_off.state_dict().keys())
 res["G6"] = (k_on == k_off, f"state_dict keys identical (same order)={k_on == k_off}, n={len(k_on)}")
 
