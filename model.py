@@ -6,6 +6,7 @@ import math
 from itertools import combinations 
 
 from torch.autograd import Variable
+from torch.utils.checkpoint import checkpoint_sequential
 
 import torchvision.models as models
 
@@ -159,12 +160,53 @@ class CNN_TRX(nn.Module):
         last_layer_idx = -1
         self.resnet = nn.Sequential(*list(resnet.children())[:last_layer_idx])
 
-        self.transformers = nn.ModuleList([TemporalCrossTransformer(args, s) for s in args.temp_set]) 
+        self.transformers = nn.ModuleList([TemporalCrossTransformer(args, s) for s in args.temp_set])
+
+        # 1202 --grad_ckpt (default off): gradient checkpointing of the ResNet only, to fit RN50 in 12 GB.
+        self.grad_ckpt = getattr(self.args, "grad_ckpt", False)
+        self.ckpt_segments = 8
+        self.ckpt_calls = 0  # plain int (not a buffer): counts forwards that took the checkpoint branch
+        if self.grad_ckpt:
+            self._setup_grad_ckpt()
+
+    def _setup_grad_ckpt(self):
+        # no in-place ReLU anywhere in the backbone
+        for m in self.resnet.modules():
+            if isinstance(m, nn.ReLU):
+                m.inplace = False
+        # flat list of residual blocks: a plain Python list is a *view*; nothing is re-registered,
+        # so state_dict keys are unchanged (stored via object.__setattr__ to bypass nn.Module registration).
+        blocks = []
+        for m in self.resnet.children():
+            if isinstance(m, nn.Sequential):
+                blocks.extend(m.children())
+            else:
+                blocks.append(m)
+        object.__setattr__(self, "_ckpt_blocks", blocks)
+        # BNs inside checkpointed segments run forward twice per step (forward + recompute in backward).
+        # Two updates with momentum m equal one update with 0.1 iff (1-m)^2 = 0.9.
+        # torch's checkpoint_sequential does NOT checkpoint the last segment, so mirror its indexing exactly.
+        seg = len(blocks) // self.ckpt_segments
+        n_ckpt = seg * (self.ckpt_segments - 1)
+        self.ckpt_bn_momentum = 1.0 - math.sqrt(1.0 - 0.1)
+        self.ckpt_bn_names = []
+        names = {id(mod): n for n, mod in self.resnet.named_modules()}
+        for b in blocks[:n_ckpt]:
+            for m in b.modules():
+                if isinstance(m, nn.BatchNorm2d):
+                    m.momentum = self.ckpt_bn_momentum
+                    self.ckpt_bn_names.append(names[id(m)])
+
+    def _backbone(self, x):
+        if self.grad_ckpt and self.training and torch.is_grad_enabled():
+            self.ckpt_calls += 1
+            return checkpoint_sequential(self._ckpt_blocks, self.ckpt_segments, x, use_reentrant=False)
+        return self.resnet(x)
 
     def forward(self, context_images, context_labels, target_images):
 
-        context_features = self.resnet(context_images).squeeze()
-        target_features = self.resnet(target_images).squeeze()
+        context_features = self._backbone(context_images).squeeze()
+        target_features = self._backbone(target_images).squeeze()
 
         dim = int(context_features.shape[1])
 

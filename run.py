@@ -104,6 +104,7 @@ class Learner:
         parser.add_argument("--debug_loader", default=False, action="store_true", help="Load 1 vid per class for debugging")
         parser.add_argument("--split", type=int, default=7, help="Dataset split.")
         parser.add_argument('--sch', nargs='+', type=int, help='iters to drop learning rate', default=[1000000])
+        parser.add_argument("--grad_ckpt", default=False, action="store_true", help="1202: gradient checkpointing of the ResNet (checkpoint_sequential, 8 segments). Default off.")
 
         args = parser.parse_args()
         
