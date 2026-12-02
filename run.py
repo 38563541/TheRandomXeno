@@ -127,6 +127,12 @@ class Learner:
             args.num_workers = 3
             args.scratch = os.path.expanduser("~/trx_data/baseline_1202")
 
+        if args.grad_ckpt:
+            # 1202: allocator setting only (no effect on results); must be set before CUDA is first used.
+            # Reduces reserved-but-unallocated fragmentation so 5-shot stays under 11 GiB.
+            os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+            print("PYTORCH_CUDA_ALLOC_CONF=%s (cuda initialized yet: %s)" % (os.environ["PYTORCH_CUDA_ALLOC_CONF"], torch.cuda.is_initialized()))
+
         if args.checkpoint_dir == None:
             print("need to specify a checkpoint dir")
             exit(1)

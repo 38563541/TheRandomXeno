@@ -163,9 +163,9 @@ class CNN_TRX(nn.Module):
 
         self.transformers = nn.ModuleList([TemporalCrossTransformer(args, s) for s in args.temp_set])
 
-        # 1202 --grad_ckpt (default off): gradient checkpointing of the ResNet only (8 segments), to fit RN50 in 12 GB.
+        # 1202 --grad_ckpt (default off): gradient checkpointing of the ResNet only (6 segments, all checkpointed), to fit RN50 in 12 GB.
         self.grad_ckpt = getattr(self.args, "grad_ckpt", False)
-        self.ckpt_segments = 8
+        self.ckpt_segments = 6  # 1202 stage 4: 6 = lowest measured 5-shot peak (8 -> 11.05 GiB nvidia-smi)
         self.ckpt_calls = 0  # plain int (not a buffer): counts forwards that took the checkpoint branch
         if self.grad_ckpt:
             self._setup_grad_ckpt()
@@ -211,24 +211,23 @@ class CNN_TRX(nn.Module):
         if not (self.grad_ckpt and self.training and torch.is_grad_enabled()):
             return self.resnet(x)
         self.ckpt_calls += 1
-        # same segmentation as torch.utils.checkpoint.checkpoint_sequential(blocks, 8, x, use_reentrant=False):
-        # first segments-1 chunks checkpointed, last chunk run normally. Written out because checkpoint_sequential
-        # does not forward context_fn.
+        # ALL chunks are checkpointed, including the last one (torch's checkpoint_sequential leaves the last chunk
+        # un-checkpointed, which does not fit 5-shot in 12 GB: TRX keeps support and query activations at once).
+        # Boundaries: round(i * n / segments). Written out because checkpoint_sequential does not forward context_fn.
         blocks, segments = self._ckpt_blocks, self.ckpt_segments
-        seg = len(blocks) // segments
+        n = len(blocks)
+        bounds = [round(i * n / segments) for i in range(segments + 1)]
 
         def run(start, end):
             def f(inp):
-                for j in range(start, end + 1):
+                for j in range(start, end):
                     inp = blocks[j](inp)
                 return inp
             return f
 
-        end = -1
-        for start in range(0, seg * (segments - 1), seg):
-            end = start + seg - 1
+        for start, end in zip(bounds[:-1], bounds[1:]):
             x = checkpoint(run(start, end), x, use_reentrant=False, context_fn=self._ckpt_context)
-        return run(end + 1, len(blocks) - 1)(x)
+        return x
 
     def forward(self, context_images, context_labels, target_images):
 
