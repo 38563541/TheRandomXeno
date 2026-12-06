@@ -140,6 +140,89 @@ class TemporalCrossTransformer(nn.Module):
         return torch.reshape(class_mask_indices, (-1,))  # reshape to be a 1D vector
         
 
+def pool_hausdorff_bidirectional(q_set, s_set, chunk_s=64):
+    """1207: verbatim port of TheRandomXeno matching/mean_hausdorff.py pool_hausdorff(mode="bidirectional")
+    at commit 91cd128 (lst/side-tuning-1005). K support videos are flattened into one tuple pool.
+    q_set (nq, Tq, d), s_set (ns, Ts, d) -> (nq,) = 0.5 * (mean_q min_s ||q-s||^2 + mean_s min_q ||s-q||^2)."""
+    nq, Tq, d = q_set.shape
+    s_flat = s_set.reshape(-1, d)
+    S = s_flat.shape[0]
+    device, dtype = q_set.device, q_set.dtype
+
+    # Q -> S
+    min_dist_q = torch.full((nq, Tq), float("inf"), device=device, dtype=dtype)
+    q_norm = (q_set ** 2).sum(dim=-1, keepdim=True)
+    for start in range(0, S, chunk_s):
+        end = min(start + chunk_s, S)
+        s_chunk = s_flat[start:end]
+        s_norm = (s_chunk ** 2).sum(dim=-1).view(1, 1, -1)
+        qs = torch.matmul(q_set, s_chunk.t())
+        dist2 = (q_norm + s_norm - 2.0 * qs).clamp(min=0)
+        min_dist_q = torch.minimum(min_dist_q, dist2.min(dim=-1).values)
+    d_q2s = min_dist_q.mean(dim=-1)
+
+    # S -> Q
+    min_dist_s = torch.full((nq, S), float("inf"), device=device, dtype=dtype)
+    q_flat = q_set.reshape(nq * Tq, d)
+    q_flat_t = q_flat.t()
+    q_flat_norm = (q_flat ** 2).sum(dim=-1).view(1, -1)
+    for start in range(0, S, chunk_s):
+        end = min(start + chunk_s, S)
+        s_chunk = s_flat[start:end]
+        s_norm = (s_chunk ** 2).sum(dim=-1).view(-1, 1)
+        sq = torch.matmul(s_chunk, q_flat_t)
+        dist2 = (s_norm + q_flat_norm - 2.0 * sq).clamp(min=0)
+        dist2 = dist2.view(end - start, nq, Tq)
+        min_dist_s[:, start:end] = dist2.min(dim=-1).values.t()
+    d_s2q = min_dist_s.mean(dim=-1)
+    return 0.5 * (d_q2s + d_s2q)
+
+
+class DelayedAggTRX(nn.Module):
+    """1207: the "B1" head of TheRandomXeno (models/stage1_model.py TRXSetMatching at 91cd128, config
+    b1_backbone_1shot.yaml: matching=bidirectional, set_aggregation=pool), ported without prototype aggregation.
+    Differences from TemporalCrossTransformer: one shared linear map + LayerNorm for query and support tuples
+    (no separate k/v maps, no attention, no query-specific prototype); class distance = bidirectional mean-Hausdorff
+    between the query's tuple set and the pooled tuple set of all K support videos of the class.
+    Generalised from pairs-only to any temporal_set_size (B1 asserted 2) so it can run with --temp_set 2 3."""
+
+    def __init__(self, args, temporal_set_size=2):
+        super(DelayedAggTRX, self).__init__()
+        self.args = args
+        self.temporal_set_size = temporal_set_size
+        max_len = int(self.args.seq_len * 1.5)
+        self.pe = PositionalEncoding(self.args.trans_linear_in_dim, self.args.trans_dropout, max_len=max_len)
+        self.embed_linear = nn.Linear(self.args.trans_linear_in_dim * temporal_set_size, self.args.trans_linear_out_dim)
+        self.norm = nn.LayerNorm(self.args.trans_linear_out_dim)
+        frame_idxs = list(range(self.args.seq_len))
+        tuples = torch.tensor(list(combinations(frame_idxs, temporal_set_size)), dtype=torch.long)
+        self.register_buffer("tuples", tuples, persistent=False)
+        self.tuples_len = tuples.shape[0]
+        self.support_chunk = 64
+
+    def _make_tuple_set(self, x):
+        tuples = self.tuples.to(x.device)
+        x = self.pe(x)
+        feats = []
+        for p in tuples:
+            xp = torch.index_select(x, dim=-2, index=p)
+            feats.append(xp.reshape(x.shape[0], -1))
+        feats = torch.stack(feats, dim=1)
+        return self.norm(self.embed_linear(feats))
+
+    def forward(self, support_set, support_labels, queries):
+        unique_labels = torch.unique(support_labels)
+        q_set = self._make_tuple_set(queries)       # B1 order: queries first, then support
+        s_set = self._make_tuple_set(support_set)
+        all_distances_tensor = torch.zeros(q_set.shape[0], self.args.way, device=q_set.device, dtype=q_set.dtype)
+        for c in unique_labels:
+            idx = TemporalCrossTransformer._extract_class_indices(support_labels, c)
+            class_s = torch.index_select(s_set, 0, idx)
+            dist = pool_hausdorff_bidirectional(q_set, class_s, chunk_s=self.support_chunk)
+            all_distances_tensor[:, c.long()] = -dist
+        return {"logits": all_distances_tensor}
+
+
 class CNN_TRX(nn.Module):
     """
     Standard Resnet connected to a Temporal Cross Transformer.
@@ -161,7 +244,18 @@ class CNN_TRX(nn.Module):
         last_layer_idx = -1
         self.resnet = nn.Sequential(*list(resnet.children())[:last_layer_idx])
 
-        self.transformers = nn.ModuleList([TemporalCrossTransformer(args, s) for s in args.temp_set])
+        if getattr(self.args, "delayed_agg", False):
+            # 1207 --delayed_agg: B1 head (no prototype aggregation) per cardinality.
+            # CPU RNG alignment: the B1 heads are initialised from the same RNG state the TRX heads would start from,
+            # then the RNG is rewound and the TRX heads are built and discarded, so the RNG state after __init__
+            # (which seeds the DataLoader workers -> episodes) is identical to the baseline with the same --seed.
+            rng0 = torch.get_rng_state()
+            self.transformers = nn.ModuleList([DelayedAggTRX(args, s) for s in args.temp_set])
+            torch.set_rng_state(rng0)
+            _discard = nn.ModuleList([TemporalCrossTransformer(args, s) for s in args.temp_set])
+            del _discard
+        else:
+            self.transformers = nn.ModuleList([TemporalCrossTransformer(args, s) for s in args.temp_set])
 
         # 1202 --grad_ckpt (default off): gradient checkpointing of the ResNet only (6 segments, all checkpointed), to fit RN50 in 12 GB.
         self.grad_ckpt = getattr(self.args, "grad_ckpt", False)
