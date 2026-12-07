@@ -22,6 +22,6 @@ with open(csv_path, "a", newline="") as f:
     if new:
         w.writerow(HEADER)
     for (ln, acc, ci), it in zip(rows, test_iters):
-        r = [run_name, shot, seed, it, f"{acc:.4f}", f"{ci:.4f}", ntt, commit, ckdir, log, ln, "on" if "delayed_agg=True" in opts else "off"]
+        r = [run_name, shot, seed, it, f"{acc:.4f}", f"{ci:.4f}", ntt, commit, ckdir, log, ln, ("pure" if "delayed_agg_pure=True" in opts else "on" if "delayed_agg=True" in opts else "off")]
         assert len(r) == len(HEADER)
         w.writerow(r); print("appended", r)

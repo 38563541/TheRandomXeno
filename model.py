@@ -219,7 +219,36 @@ class DelayedAggTRX(nn.Module):
             idx = TemporalCrossTransformer._extract_class_indices(support_labels, c)
             class_s = torch.index_select(s_set, 0, idx)
             dist = pool_hausdorff_bidirectional(q_set, class_s, chunk_s=self.support_chunk)
-            all_distances_tensor[:, c.long()] = -dist
+            tau = getattr(self.args, "logit_temp", 1.0)
+            all_distances_tensor[:, c.long()] = -dist if tau == 1.0 else -dist / tau   # 1207b: --logit_temp (1 = unchanged path)
+        return {"logits": all_distances_tensor}
+
+
+class DelayedAggPureTRX(TemporalCrossTransformer):
+    """1207b --delayed_agg_pure: the TRX head (same modules in the same order -> identical init and RNG use; same PE, tuples,
+    k_linear / v_linear / norm_k, values un-normalised as in TRX) with attention and the query-specific prototype removed.
+    The K support videos' value tuples of a class are pooled and compared to the query's value tuples with the same
+    bidirectional mean-Hausdorff as --delayed_agg. logit = -distance (/ --logit_temp).
+    Without attention nothing reads the keys, so k_linear and norm_k (like upstream's norm_v) receive no gradient."""
+
+    def forward(self, support_set, support_labels, queries):
+        n_queries = queries.shape[0]
+        n_support = support_set.shape[0]
+        support_set = self.pe(support_set)            # same order as TRX: support first
+        queries = self.pe(queries)
+        s = [torch.index_select(support_set, -2, p.to(support_set.device)).reshape(n_support, -1) for p in self.tuples]
+        q = [torch.index_select(queries, -2, p.to(queries.device)).reshape(n_queries, -1) for p in self.tuples]
+        support_set = torch.stack(s, dim=-2)
+        queries = torch.stack(q, dim=-2)
+        mh_support_set_vs = self.v_linear(support_set)   # values, no norm (as TRX)
+        mh_queries_vs = self.v_linear(queries)
+        unique_labels = torch.unique(support_labels)
+        all_distances_tensor = torch.zeros(n_queries, self.args.way, device=queries.device, dtype=mh_queries_vs.dtype)
+        tau = getattr(self.args, "logit_temp", 1.0)
+        for c in unique_labels:
+            class_v = torch.index_select(mh_support_set_vs, 0, self._extract_class_indices(support_labels, c))
+            dist = pool_hausdorff_bidirectional(mh_queries_vs, class_v, chunk_s=64)
+            all_distances_tensor[:, c.long()] = -dist if tau == 1.0 else -dist / tau
         return {"logits": all_distances_tensor}
 
 
@@ -244,7 +273,15 @@ class CNN_TRX(nn.Module):
         last_layer_idx = -1
         self.resnet = nn.Sequential(*list(resnet.children())[:last_layer_idx])
 
-        if getattr(self.args, "delayed_agg", False):
+        _dagg, _pure = getattr(self.args, "delayed_agg", False), getattr(self.args, "delayed_agg_pure", False)
+        if _dagg and _pure:
+            raise ValueError("--delayed_agg and --delayed_agg_pure are mutually exclusive")
+        if getattr(self.args, "logit_temp", 1.0) != 1.0 and not (_dagg or _pure):
+            raise ValueError("--logit_temp != 1 only applies to --delayed_agg / --delayed_agg_pure")
+        if _pure:
+            # 1207b: subclass of TemporalCrossTransformer -> identical init / RNG consumption, no discard trick needed
+            self.transformers = nn.ModuleList([DelayedAggPureTRX(args, s) for s in args.temp_set])
+        elif getattr(self.args, "delayed_agg", False):
             # 1207 --delayed_agg: B1 head (no prototype aggregation) per cardinality.
             # CPU RNG alignment: the B1 heads are initialised from the same RNG state the TRX heads would start from,
             # then the RNG is rewound and the TRX heads are built and discarded, so the RNG state after __init__
