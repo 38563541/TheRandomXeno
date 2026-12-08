@@ -78,6 +78,11 @@ class TemporalCrossTransformer(nn.Module):
         queries_ks = self.k_linear(queries)
         support_set_vs = self.v_linear(support_set)
         queries_vs = self.v_linear(queries)
+        s_vs_per_query = None
+        if getattr(self, "intra", None) is not None:   # 1208 --hybrid_rel: relation on the values only (keys untouched)
+            queries_vs = self.intra(queries_vs)
+            support_set_vs = self.intra(support_set_vs)
+            queries_vs, s_vs_per_query = self.inter(queries_vs, support_set_vs)   # (nq,T,d), (nq,ns,T,d)
         
         # apply norms where necessary
         mh_support_set_ks = self.norm_k(support_set_ks)
@@ -95,6 +100,8 @@ class TemporalCrossTransformer(nn.Module):
             # select keys and values for just this class
             class_k = torch.index_select(mh_support_set_ks, 0, self._extract_class_indices(support_labels, c))
             class_v = torch.index_select(mh_support_set_vs, 0, self._extract_class_indices(support_labels, c))
+            if s_vs_per_query is not None:   # 1208: per-query support values (nq,k,T,d); matmul below broadcasts over nq
+                class_v = s_vs_per_query[:, self._extract_class_indices(support_labels, c)]
             k_bs = class_k.shape[0]
 
             class_scores = torch.matmul(mh_queries_ks.unsqueeze(1), class_k.transpose(-2,-1)) / math.sqrt(self.args.trans_linear_out_dim)
@@ -215,6 +222,18 @@ class DelayedAggTRX(nn.Module):
         q_set = self._make_tuple_set(queries)       # B1 order: queries first, then support
         s_set = self._make_tuple_set(support_set)
         all_distances_tensor = torch.zeros(q_set.shape[0], self.args.way, device=q_set.device, dtype=q_set.dtype)
+        if getattr(self, "intra", None) is not None:   # 1208 --hybrid_rel: B4 (stage2_model.py @ 91cd128, relation_level=tuple)
+            q_set = self.intra(q_set)
+            s_set = self.intra(s_set)
+            q_set, s_set_per_query = self.inter(q_set, s_set)   # (nq,T,d), (nq,ns,T,d)
+            tau = getattr(self.args, "logit_temp", 1.0)
+            for c in unique_labels:
+                idx = TemporalCrossTransformer._extract_class_indices(support_labels, c)
+                class_s_pq = s_set_per_query[:, idx, :, :]
+                for qi in range(q_set.shape[0]):           # B4 loops over queries (support differs per query)
+                    d = pool_hausdorff_bidirectional(q_set[qi].unsqueeze(0), class_s_pq[qi], chunk_s=self.support_chunk)
+                    all_distances_tensor[qi, c.long()] = (-d if tau == 1.0 else -d / tau)[0]
+            return {"logits": all_distances_tensor}
         for c in unique_labels:
             idx = TemporalCrossTransformer._extract_class_indices(support_labels, c)
             class_s = torch.index_select(s_set, 0, idx)
@@ -250,6 +269,61 @@ class DelayedAggPureTRX(TemporalCrossTransformer):
             dist = pool_hausdorff_bidirectional(mh_queries_vs, class_v, chunk_s=64)
             all_distances_tensor[:, c.long()] = -dist if tau == 1.0 else -dist / tau
         return {"logits": all_distances_tensor}
+
+
+class IntraRelation(nn.Module):
+    """1208 --hybrid_rel: verbatim from TheRandomXeno relation/intra_relation.py @ 91cd128 (B4, intra_depth 1).
+    One Transformer encoder block over each video's tuple sequence: MHSA -> Add&Norm -> FFN(4x, GELU) -> Add&Norm."""
+
+    def __init__(self, dim, num_heads=8):
+        super().__init__()
+        assert dim % num_heads == 0, f"IntraRelation: dim ({dim}) must be divisible by num_heads ({num_heads})"
+        self.attn = nn.MultiheadAttention(dim, num_heads, batch_first=True)
+        self.norm1 = nn.LayerNorm(dim)
+        self.ffn = nn.Sequential(nn.Linear(dim, dim * 4), nn.GELU(), nn.Linear(dim * 4, dim))
+        self.norm2 = nn.LayerNorm(dim)
+
+    def forward(self, x):
+        attn_out, _ = self.attn(x, x, x)
+        x = self.norm1(x + attn_out)
+        x = self.norm2(x + self.ffn(x))
+        return x
+
+
+class TrueHyRSMInterRelation(nn.Module):
+    """1208 --hybrid_rel: verbatim from TheRandomXeno relation/true_hyrsm_inter_relation.py @ 91cd128 (B4 inter_style=true_hyrsm).
+    Per query: mean-pool every video over its tuples -> self-attention over [all supports + this query] -> ReLU ->
+    expand-concat with the tuple features -> 1x1 Conv1d (2d -> d). Returns query (nq,T,d) and per-query support (nq,ns,T,d)."""
+
+    def __init__(self, dim, num_heads=8):
+        super().__init__()
+        assert dim % num_heads == 0
+        self.attn = nn.MultiheadAttention(dim, num_heads, dropout=0.05, batch_first=True)
+        self.conv = nn.Conv1d(dim * 2, dim, kernel_size=1)
+        self.relu = nn.ReLU(inplace=True)
+
+    def forward(self, query_x, support_x):
+        nq, T, dim = query_x.shape
+        ns = support_x.shape[0]
+        q_pooled = query_x.mean(dim=1)
+        s_pooled = support_x.mean(dim=1)
+        s_pooled_exp = s_pooled.unsqueeze(0).expand(nq, -1, -1)
+        q_pooled_exp = q_pooled.unsqueeze(1)
+        feature_in = torch.cat([s_pooled_exp, q_pooled_exp], dim=1)
+        attended, _ = self.attn(feature_in, feature_in, feature_in)
+        feature_in = self.relu(attended)
+        s_inter = feature_in[:, :ns, :]
+        q_inter = feature_in[:, -1, :]
+        q_inter_exp = q_inter.unsqueeze(1).expand(-1, T, -1)
+        query_cat = torch.cat([query_x, q_inter_exp], dim=2)
+        enhanced_query = self.conv(query_cat.permute(0, 2, 1)).permute(0, 2, 1)
+        s_x_exp = support_x.unsqueeze(0).expand(nq, -1, -1, -1)
+        s_inter_exp = s_inter.unsqueeze(2).expand(-1, -1, T, -1)
+        support_cat = torch.cat([s_x_exp, s_inter_exp], dim=3)
+        support_flat = support_cat.reshape(nq * ns, T, dim * 2)
+        enhanced_s_flat = self.conv(support_flat.permute(0, 2, 1)).permute(0, 2, 1)
+        enhanced_support = enhanced_s_flat.reshape(nq, ns, T, dim)
+        return enhanced_query, enhanced_support
 
 
 class CNN_TRX(nn.Module):
@@ -293,6 +367,16 @@ class CNN_TRX(nn.Module):
             del _discard
         else:
             self.transformers = nn.ModuleList([TemporalCrossTransformer(args, s) for s in args.temp_set])
+
+        if getattr(self.args, "hybrid_rel", False):
+            # 1208 --hybrid_rel: one B4 relation (intra + true_hyrsm inter) per cardinality head, dim = trans_linear_out_dim.
+            # Built inside fork_rng so the CPU RNG after __init__ (-> DataLoader episodes) equals the no-relation model.
+            if _pure:
+                raise ValueError("--hybrid_rel is not supported with --delayed_agg_pure")
+            with torch.random.fork_rng(devices=[]):
+                for t in self.transformers:
+                    t.intra = IntraRelation(self.args.trans_linear_out_dim, 8)
+                    t.inter = TrueHyRSMInterRelation(self.args.trans_linear_out_dim, 8)
 
         # 1202 --grad_ckpt (default off): gradient checkpointing of the ResNet only (6 segments, all checkpointed), to fit RN50 in 12 GB.
         self.grad_ckpt = getattr(self.args, "grad_ckpt", False)
