@@ -112,7 +112,9 @@ class Learner:
         parser.add_argument('--sch', nargs='+', type=int, help='iters to drop learning rate', default=[1000000])
         parser.add_argument("--delayed_agg", default=False, action="store_true", help="1207: B1 head (no prototype aggregation; bidirectional mean-Hausdorff over the pooled support tuples) per cardinality. Default off.")
         parser.add_argument("--delayed_agg_pure", default=False, action="store_true", help="1207b: TRX head (same k/v linear, norm_k) without attention/prototype; pooled support value tuples, bidirectional mean-Hausdorff. Default off.")
-        parser.add_argument("--logit_temp", type=float, default=1.0, help="1207b: logit = -distance / logit_temp for --delayed_agg / --delayed_agg_pure. Default 1 = unchanged.")
+        parser.add_argument("--logit_temp", type=float, default=1.0, help="1207b: logit = -distance / logit_temp for --delayed_agg / --delayed_agg_pure (1211: also --trx_norm_v). Default 1 = unchanged.")
+        parser.add_argument("--trx_norm_v", default=False, action="store_true", help="1211: TRX head with LayerNorm (the defined-but-unused norm_v) on the value tuples of support and query. Default off.")
+        parser.add_argument("--dagg_pool", choices=["pooled", "per_video_mean"], default="pooled", help="1211: --delayed_agg class distance: pooled = Hausdorff to the pooled tuples of the K support videos (default); per_video_mean = mean over the K videos of the per-video Hausdorff.")
         parser.add_argument("--grad_ckpt",default=False, action="store_true", help="1202: gradient checkpointing of the ResNet (checkpoint_sequential, 8 segments). Default off.")
 
         args = parser.parse_args()

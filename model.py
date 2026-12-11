@@ -84,6 +84,9 @@ class TemporalCrossTransformer(nn.Module):
         mh_queries_ks = self.norm_k(queries_ks)
         mh_support_set_vs = support_set_vs
         mh_queries_vs = queries_vs
+        if getattr(self.args, "trx_norm_v", False):   # 1211 --trx_norm_v: use the defined-but-unused norm_v on the values (support and query)
+            mh_support_set_vs = self.norm_v(support_set_vs)
+            mh_queries_vs = self.norm_v(queries_vs)
         
         unique_labels = torch.unique(support_labels)
 
@@ -118,6 +121,8 @@ class TemporalCrossTransformer(nn.Module):
             
             # multiply by -1 to get logits
             distance = distance * -1
+            if getattr(self.args, "trx_norm_v", False) and getattr(self.args, "logit_temp", 1.0) != 1.0:
+                distance = distance / self.args.logit_temp   # 1211: --logit_temp tau_nv for --trx_norm_v only
             c_idx = c.long()
             all_distances_tensor[:,c_idx] = distance
         
@@ -218,7 +223,12 @@ class DelayedAggTRX(nn.Module):
         for c in unique_labels:
             idx = TemporalCrossTransformer._extract_class_indices(support_labels, c)
             class_s = torch.index_select(s_set, 0, idx)
-            dist = pool_hausdorff_bidirectional(q_set, class_s, chunk_s=self.support_chunk)
+            if getattr(self.args, "dagg_pool", "pooled") == "per_video_mean":
+                # 1211 --dagg_pool per_video_mean: Hausdorff between the query and EACH support video of the class, then mean over the K videos
+                dist = torch.stack([pool_hausdorff_bidirectional(q_set, class_s[k:k + 1], chunk_s=self.support_chunk)
+                                    for k in range(class_s.shape[0])], 0).mean(0)
+            else:
+                dist = pool_hausdorff_bidirectional(q_set, class_s, chunk_s=self.support_chunk)
             tau = getattr(self.args, "logit_temp", 1.0)
             all_distances_tensor[:, c.long()] = -dist if tau == 1.0 else -dist / tau   # 1207b: --logit_temp (1 = unchanged path)
         return {"logits": all_distances_tensor}
@@ -276,8 +286,13 @@ class CNN_TRX(nn.Module):
         _dagg, _pure = getattr(self.args, "delayed_agg", False), getattr(self.args, "delayed_agg_pure", False)
         if _dagg and _pure:
             raise ValueError("--delayed_agg and --delayed_agg_pure are mutually exclusive")
-        if getattr(self.args, "logit_temp", 1.0) != 1.0 and not (_dagg or _pure):
-            raise ValueError("--logit_temp != 1 only applies to --delayed_agg / --delayed_agg_pure")
+        _nv = getattr(self.args, "trx_norm_v", False)
+        if _nv and (_dagg or _pure):
+            raise ValueError("--trx_norm_v only applies to the TRX head (not with --delayed_agg / --delayed_agg_pure)")
+        if getattr(self.args, "logit_temp", 1.0) != 1.0 and not (_dagg or _pure or _nv):
+            raise ValueError("--logit_temp != 1 only applies to --delayed_agg / --delayed_agg_pure / --trx_norm_v")
+        if getattr(self.args, "dagg_pool", "pooled") != "pooled" and not _dagg:
+            raise ValueError("--dagg_pool per_video_mean only applies to --delayed_agg")
         if _pure:
             # 1207b: subclass of TemporalCrossTransformer -> identical init / RNG consumption, no discard trick needed
             self.transformers = nn.ModuleList([DelayedAggPureTRX(args, s) for s in args.temp_set])
