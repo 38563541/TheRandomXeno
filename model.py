@@ -198,7 +198,8 @@ class DelayedAggTRX(nn.Module):
         max_len = int(self.args.seq_len * 1.5)
         self.pe = PositionalEncoding(self.args.trans_linear_in_dim, self.args.trans_dropout, max_len=max_len)
         self.embed_linear = nn.Linear(self.args.trans_linear_in_dim * temporal_set_size, self.args.trans_linear_out_dim)
-        self.norm = nn.LayerNorm(self.args.trans_linear_out_dim)
+        # 1214 --ln_no_affine: LayerNorm without learnable weight/bias (identical forward at init: weight 1, bias 0)
+        self.norm = nn.LayerNorm(self.args.trans_linear_out_dim, elementwise_affine=not getattr(self.args, "ln_no_affine", False))
         frame_idxs = list(range(self.args.seq_len))
         tuples = torch.tensor(list(combinations(frame_idxs, temporal_set_size)), dtype=torch.long)
         self.register_buffer("tuples", tuples, persistent=False)
@@ -311,6 +312,8 @@ class CNN_TRX(nn.Module):
             raise ValueError("--logit_temp != 1 only applies to --delayed_agg / --delayed_agg_pure / --trx_norm_v")
         if getattr(self.args, "dagg_pool", "pooled") != "pooled" and not _dagg:
             raise ValueError("--dagg_pool per_video_mean only applies to --delayed_agg")
+        if getattr(self.args, "ln_no_affine", False) and not _dagg:
+            raise ValueError("--ln_no_affine only applies to --delayed_agg")
         if _pure:
             # 1207b: subclass of TemporalCrossTransformer -> identical init / RNG consumption, no discard trick needed
             self.transformers = nn.ModuleList([DelayedAggPureTRX(args, s) for s in args.temp_set])
@@ -333,6 +336,13 @@ class CNN_TRX(nn.Module):
         self.ckpt_calls = 0  # plain int (not a buffer): counts forwards that took the checkpoint branch
         if self.grad_ckpt:
             self._setup_grad_ckpt()
+        # 1214 --head_scale_ema: per-head logit scale s_h (EMA 0.99 of the per-query logit range on training batches, init = first training
+        # batch); heads combined as mean_h(logits_h * s_ref / s_h), s_ref = mean_h s_h. No gradient; stored in the state_dict; eval uses stored s_h.
+        self.head_scale_ema = getattr(self.args, "head_scale_ema", False)
+        if self.head_scale_ema:
+            self.register_buffer("head_scale", torch.ones(len(self.args.temp_set)))
+            self.register_buffer("head_scale_init", torch.zeros((), dtype=torch.bool))
+        self.last_head_ranges = None   # 1214 logging: per-head per-query logit range of the last training forward (detached tensor)
 
     def _setup_grad_ckpt(self):
         # no in-place ReLU anywhere in the backbone
@@ -404,6 +414,18 @@ class CNN_TRX(nn.Module):
         target_features = target_features.reshape(-1, self.args.seq_len, dim)
 
         all_logits = [t(context_features, context_labels, target_features)['logits'] for t in self.transformers]
+        if self.training and torch.is_grad_enabled() and (self.head_scale_ema or getattr(self.args, "log_head_range", False)):
+            with torch.no_grad():
+                r = torch.stack([(l.max(-1).values - l.min(-1).values).mean() for l in all_logits]).detach()
+            self.last_head_ranges = r
+            if self.head_scale_ema:
+                if bool(self.head_scale_init):
+                    self.head_scale.mul_(0.99).add_(0.01 * r)
+                else:
+                    self.head_scale.copy_(r); self.head_scale_init.fill_(True)
+        if self.head_scale_ema:
+            s = self.head_scale.detach()
+            all_logits = [l * (s.mean() / s[h]) for h, l in enumerate(all_logits)]
         all_logits = torch.stack(all_logits, dim=-1)
         sample_logits = all_logits 
         sample_logits = torch.mean(sample_logits, dim=[-1])

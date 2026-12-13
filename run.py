@@ -115,6 +115,9 @@ class Learner:
         parser.add_argument("--logit_temp", type=float, default=1.0, help="1207b: logit = -distance / logit_temp for --delayed_agg / --delayed_agg_pure (1211: also --trx_norm_v). Default 1 = unchanged.")
         parser.add_argument("--trx_norm_v", default=False, action="store_true", help="1211: TRX head with LayerNorm (the defined-but-unused norm_v) on the value tuples of support and query. Default off.")
         parser.add_argument("--dagg_pool", choices=["pooled", "per_video_mean", "position_mean"], default="pooled", help="1211: --delayed_agg class distance: pooled = Hausdorff to the pooled tuples of the K support videos (default); per_video_mean = mean over the K videos of the per-video Hausdorff; 1213 position_mean = per tuple position, mean of the K videos' pre-LayerNorm embeddings, then LayerNorm -> T class tuples.")
+        parser.add_argument("--head_scale_ema", default=False, action="store_true", help="1214: rescale each head's logits by s_ref/s_h (EMA 0.99 of per-query logit range on training batches) before averaging. Default off.")
+        parser.add_argument("--ln_no_affine", default=False, action="store_true", help="1214: --delayed_agg heads' LayerNorm without learnable weight/bias. Default off.")
+        parser.add_argument("--log_head_range", default=False, action="store_true", help="1214: log every print_freq tasks the mean per-query logit range of each head on the training batches (logging only).")
         parser.add_argument("--grad_ckpt",default=False, action="store_true", help="1202: gradient checkpointing of the ResNet (checkpoint_sequential, 8 segments). Default off.")
 
         args = parser.parse_args()
@@ -173,6 +176,7 @@ class Learner:
                 total_iterations = self.args.training_iterations
 
                 iteration = self.start_iteration
+                hr_sum, hr_n = None, 0   # 1214 --log_head_range accumulators
                 for task_dict in self.video_loader:
                     if iteration >= total_iterations:
                         break
@@ -180,6 +184,9 @@ class Learner:
                     torch.set_grad_enabled(True)
 
                     task_loss, task_accuracy = self.train_task(task_dict)
+                    if getattr(self.args, "log_head_range", False):   # 1214 logging only
+                        hr_sum = self.model.last_head_ranges if hr_sum is None else hr_sum + self.model.last_head_ranges
+                        hr_n += 1
                     train_accuracies.append(task_accuracy)
                     losses.append(task_loss)
 
@@ -195,6 +202,11 @@ class Learner:
                                               torch.Tensor(train_accuracies).mean().item()))
                         train_accuracies = []
                         losses = []
+                        if getattr(self.args, "log_head_range", False):
+                            print_and_log(self.logfile, 'HeadRange [{}/{}]: per-head mean per-query logit range on the last {} training tasks = {}{}'.format(
+                                iteration + 1, total_iterations, hr_n, [round(x, 5) for x in (hr_sum / hr_n).tolist()],
+                                '' if not getattr(self.args, "head_scale_ema", False) else '; head_scale s_h = {}'.format([round(x, 5) for x in self.model.head_scale.tolist()])))
+                            hr_sum, hr_n = None, 0
 
                     if ((iteration + 1) % self.args.save_freq == 0) and (iteration + 1) != total_iterations:
                         self.save_checkpoint(iteration + 1)
