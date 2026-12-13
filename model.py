@@ -206,6 +206,11 @@ class DelayedAggTRX(nn.Module):
         self.support_chunk = 64
 
     def _make_tuple_set(self, x):
+        return self.norm(self._embed_tuples(x))
+
+    def _embed_tuples(self, x):
+        """1213: tuple embedding after embed_linear, BEFORE the LayerNorm, (n, T, D). Tuple j is the same frame-index combination
+        self.tuples[j] (itertools.combinations order, fixed at __init__) for every video."""
         tuples = self.tuples.to(x.device)
         x = self.pe(x)
         feats = []
@@ -213,16 +218,29 @@ class DelayedAggTRX(nn.Module):
             xp = torch.index_select(x, dim=-2, index=p)
             feats.append(xp.reshape(x.shape[0], -1))
         feats = torch.stack(feats, dim=1)
-        return self.norm(self.embed_linear(feats))
+        return self.embed_linear(feats)
 
     def forward(self, support_set, support_labels, queries):
         unique_labels = torch.unique(support_labels)
         q_set = self._make_tuple_set(queries)       # B1 order: queries first, then support
-        s_set = self._make_tuple_set(support_set)
+        posmean = getattr(self.args, "dagg_pool", "pooled") == "position_mean"
+        if posmean:
+            s_pre = self._embed_tuples(support_set)   # 1213: pre-LayerNorm support tuples (same dropout/RNG use as the pooled path)
+        else:
+            s_set = self._make_tuple_set(support_set)
         all_distances_tensor = torch.zeros(q_set.shape[0], self.args.way, device=q_set.device, dtype=q_set.dtype)
-        for c in unique_labels:
+        if posmean:
+            # 1213 --dagg_pool position_mean: per class, mean over its K videos at each tuple position (pre-LayerNorm) -> (T, D); the class
+            # means are stacked and LayerNorm-ed in ONE call (same op/shape as the pooled path when K = 1) -> (n_classes, T, D)
+            class_means = torch.stack([torch.index_select(s_pre, 0, TemporalCrossTransformer._extract_class_indices(support_labels, c)).mean(0)
+                                       for c in unique_labels], 0)
+            class_tuples = self.norm(class_means)
+        for label_idx, c in enumerate(unique_labels):
             idx = TemporalCrossTransformer._extract_class_indices(support_labels, c)
-            class_s = torch.index_select(s_set, 0, idx)
+            if posmean:
+                class_s = class_tuples[label_idx:label_idx + 1]   # (1, T, D): the class's T position-mean tuples
+            else:
+                class_s = torch.index_select(s_set, 0, idx)
             if getattr(self.args, "dagg_pool", "pooled") == "per_video_mean":
                 # 1211 --dagg_pool per_video_mean: Hausdorff between the query and EACH support video of the class, then mean over the K videos
                 dist = torch.stack([pool_hausdorff_bidirectional(q_set, class_s[k:k + 1], chunk_s=self.support_chunk)

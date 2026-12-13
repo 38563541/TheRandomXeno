@@ -114,7 +114,7 @@ class Learner:
         parser.add_argument("--delayed_agg_pure", default=False, action="store_true", help="1207b: TRX head (same k/v linear, norm_k) without attention/prototype; pooled support value tuples, bidirectional mean-Hausdorff. Default off.")
         parser.add_argument("--logit_temp", type=float, default=1.0, help="1207b: logit = -distance / logit_temp for --delayed_agg / --delayed_agg_pure (1211: also --trx_norm_v). Default 1 = unchanged.")
         parser.add_argument("--trx_norm_v", default=False, action="store_true", help="1211: TRX head with LayerNorm (the defined-but-unused norm_v) on the value tuples of support and query. Default off.")
-        parser.add_argument("--dagg_pool", choices=["pooled", "per_video_mean"], default="pooled", help="1211: --delayed_agg class distance: pooled = Hausdorff to the pooled tuples of the K support videos (default); per_video_mean = mean over the K videos of the per-video Hausdorff.")
+        parser.add_argument("--dagg_pool", choices=["pooled", "per_video_mean", "position_mean"], default="pooled", help="1211: --delayed_agg class distance: pooled = Hausdorff to the pooled tuples of the K support videos (default); per_video_mean = mean over the K videos of the per-video Hausdorff; 1213 position_mean = per tuple position, mean of the K videos' pre-LayerNorm embeddings, then LayerNorm -> T class tuples.")
         parser.add_argument("--grad_ckpt",default=False, action="store_true", help="1202: gradient checkpointing of the ResNet (checkpoint_sequential, 8 segments). Default off.")
 
         args = parser.parse_args()
