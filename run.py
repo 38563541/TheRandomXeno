@@ -118,6 +118,8 @@ class Learner:
         parser.add_argument("--head_scale_ema", default=False, action="store_true", help="1214: rescale each head's logits by s_ref/s_h (EMA 0.99 of per-query logit range on training batches) before averaging. Default off.")
         parser.add_argument("--ln_no_affine", default=False, action="store_true", help="1214: --delayed_agg heads' LayerNorm without learnable weight/bias. Default off.")
         parser.add_argument("--log_head_range", default=False, action="store_true", help="1214: log every print_freq tasks the mean per-query logit range of each head on the training batches (logging only).")
+        parser.add_argument("--norm_meanstd", default=False, action="store_true", help="1215: normalise input clips with HyRSM mean 0.45 / std 0.225 (all clips, train and test). Default off.")
+        parser.add_argument("--query_aug", default=False, action="store_true", help="1215: HyRSM query-only horizontal flip + ColorJitter on training queries, private RNG (episodes unchanged). Default off.")
         parser.add_argument("--grad_ckpt",default=False, action="store_true", help="1202: gradient checkpointing of the ResNet (checkpoint_sequential, 8 segments). Default off.")
 
         args = parser.parse_args()

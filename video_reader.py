@@ -73,6 +73,11 @@ class VideoDataset(torch.utils.data.Dataset):
         self.test_split = Split()
 
         self.setup_transforms()
+        # 1215 --query_aug / --norm_meanstd (default off). query_aug uses a PRIVATE random.Random per DataLoader worker (created lazily
+        # inside the worker; seed derived from --seed and the worker id), never the global python / torch / numpy RNG -> episodes unchanged.
+        self.query_aug = getattr(args, "query_aug", False)
+        self.norm_meanstd = getattr(args, "norm_meanstd", False)
+        self._qa_rng, self._qa_jitter = None, None
         self._select_fold()
         self.read_dir()
 
@@ -321,6 +326,19 @@ class VideoDataset(torch.utils.data.Dataset):
                 target_labels.append(bl)
                 real_target_labels.append(bc)
         
+        if self.train and self.query_aug:   # 1215: HyRSM query-only flip + ColorJitter (train only), private RNG
+            import hyrsm_aug
+            if self._qa_rng is None:
+                wi = torch.utils.data.get_worker_info()
+                self._qa_rng = random.Random(1000003 * (self.args.seed if self.args.seed is not None else 0) + 7919 + (wi.id if wi is not None else 0))
+                self._qa_jitter = hyrsm_aug.ColorJitter(brightness=0.5, contrast=0.5, saturation=0.5, hue=0.25, grayscale=0.3, consistent=True,
+                                                        shuffle=True, gray_first=True, is_split=False, rng=self._qa_rng)
+                assert self._qa_jitter.consistent and not self._qa_jitter.is_split   # the only paths that avoid the global RNGs
+            target_set = [hyrsm_aug.query_aug(v, self._qa_rng, self._qa_jitter) for v in target_set]
+        if self.norm_meanstd:   # 1215: HyRSM NormalizeVideo mean 0.45 / std 0.225 (HyRSM configs/pool/base.yaml:59-60), all clips, train and test
+            support_set = [(v - 0.45) / 0.225 for v in support_set]
+            target_set = [(v - 0.45) / 0.225 for v in target_set]
+
         s = list(zip(support_set, support_labels))
         random.shuffle(s)
         support_set, support_labels = zip(*s)
