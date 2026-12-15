@@ -25,11 +25,11 @@ watch(){  # pid name -> PK MN (30 s polling)
   while kill -0 $P 2>/dev/null; do v=$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits); [ "$v" -gt "$PK" ] && PK=$v; a=$(free -m | awk '/Mem:/{print $7}'); [ "$a" -lt "$MN" ] && MN=$a
     other=$(nvidia-smi --query-compute-apps=pid --format=csv,noheader | grep -v -w "$P" | tr '\n' ' '); [ -n "${other// }" ] && say "WARNING foreign GPU process(es) during $2: $other"; sleep 30; done; }
 say "driver 1216 start, commit $(git rev-parse --short HEAD); waiting for the 1215 driver"
-while ! grep -q "driver finished" $PL/logs/1215_driver.log; do
-  if ! pgrep -f "verify_1202/run_1215.sh" >/dev/null; then sleep 5; grep -q "driver finished" $PL/logs/1215_driver.log && break; say "1215 driver ended WITHOUT 'driver finished' -> stop (report)"; exit 9; fi
+while ! grep -qE "^[0-9: -]+ driver finished$" $PL/logs/1215_driver.log; do
+  if ! pgrep -f "verify_1202/run_1215.sh" >/dev/null; then sleep 5; grep -qE "^[0-9: -]+ driver finished$" $PL/logs/1215_driver.log && break; say "1215 driver ended WITHOUT 'driver finished' -> stop (report)"; exit 9; fi
   sleep 120
 done
-say "1215 driver finished: $(grep 'driver finished' $PL/logs/1215_driver.log | tail -1 | cut -c1-19)"
+say "1215 driver finished: $(grep -E '^[0-9: -]+ driver finished$' $PL/logs/1215_driver.log | tail -1 | cut -c1-19)"
 [ "$(git status --porcelain -uno | wc -l)" -ne 0 ] && { say "working tree dirty -> abort"; exit 3; }
 [ -f $N/ram_flag.STOP ] && mv $N/ram_flag.STOP $N/ram_flag.STOP.used_$(date +%m%d%H%M%S); setsid nohup $N/ram_flag.sh >/dev/null 2>&1 < /dev/null &
 export OMP_NUM_THREADS=4
