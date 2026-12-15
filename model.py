@@ -183,6 +183,20 @@ def pool_hausdorff_bidirectional(q_set, s_set, chunk_s=64):
     return 0.5 * (d_q2s + d_s2q)
 
 
+def pool_hausdorff_cosine(q_set, s_set):
+    """1216 --dagg_distance cos_temp: old repo matching/mean_hausdorff.py pool_hausdorff(mode="bidirectional", distance="cosine")
+    (lines 175-243 with pairwise_distance lines 42-45): pairwise d = clamp(1 - cos(q, s), 0, 2) on L2-normalised tuples, K support
+    videos pooled; 0.5 * (mean_q min_s d + mean_s min_q d). (Computed without chunking: same values, the min over chunks is exact.)"""
+    nq, Tq, d = q_set.shape
+    s_flat = s_set.reshape(-1, d)
+    qn = torch.nn.functional.normalize(q_set, dim=-1); sn = torch.nn.functional.normalize(s_flat, dim=-1)
+    d_qs = (1.0 - torch.matmul(qn, sn.t())).clamp(min=0.0, max=2.0)                         # (nq, Tq, S)
+    d_q2s = d_qs.min(dim=-1).values.mean(dim=-1)
+    d_sq = (1.0 - torch.matmul(sn, qn.reshape(nq * Tq, d).t())).clamp(min=0.0, max=2.0)     # (S, nq*Tq)
+    d_s2q = d_sq.view(-1, nq, Tq).min(dim=-1).values.t().mean(dim=-1)
+    return 0.5 * (d_q2s + d_s2q)
+
+
 class DelayedAggTRX(nn.Module):
     """1207: the "B1" head of TheRandomXeno (models/stage1_model.py TRXSetMatching at 91cd128, config
     b1_backbone_1shot.yaml: matching=bidirectional, set_aggregation=pool), ported without prototype aggregation.
@@ -242,6 +256,13 @@ class DelayedAggTRX(nn.Module):
                 class_s = class_tuples[label_idx:label_idx + 1]   # (1, T, D): the class's T position-mean tuples
             else:
                 class_s = torch.index_select(s_set, 0, idx)
+            if getattr(self.args, "dagg_distance", "l2_tau") == "cos_temp":   # 1216: cosine distance, logit = -d (scale applied in CNN_TRX)
+                if getattr(self.args, "dagg_pool", "pooled") == "per_video_mean":
+                    dist = torch.stack([pool_hausdorff_cosine(q_set, class_s[k:k + 1]) for k in range(class_s.shape[0])], 0).mean(0)
+                else:
+                    dist = pool_hausdorff_cosine(q_set, class_s)
+                all_distances_tensor[:, c.long()] = -dist
+                continue
             if getattr(self.args, "dagg_pool", "pooled") == "per_video_mean":
                 # 1211 --dagg_pool per_video_mean: Hausdorff between the query and EACH support video of the class, then mean over the K videos
                 dist = torch.stack([pool_hausdorff_bidirectional(q_set, class_s[k:k + 1], chunk_s=self.support_chunk)
@@ -342,7 +363,16 @@ class CNN_TRX(nn.Module):
         if self.head_scale_ema:
             self.register_buffer("head_scale", torch.ones(len(self.args.temp_set)))
             self.register_buffer("head_scale_init", torch.zeros((), dtype=torch.bool))
-        self.last_head_ranges = None   # 1214 logging: per-head per-query logit range of the last training forward (detached tensor)
+        self.last_head_ranges = None
+        # 1216 --dagg_distance cos_temp: learnable logit scale (old repo models/recipe.py:17-45): stored as log(s), init log(10), no bounds,
+        # applied to the head-averaged logits; created last (no RNG use: a constant tensor).
+        self.cos_temp = getattr(self.args, "dagg_distance", "l2_tau") == "cos_temp"
+        if self.cos_temp:
+            if not getattr(self.args, "delayed_agg", False):
+                raise ValueError("--dagg_distance cos_temp only applies to --delayed_agg")
+            if getattr(self.args, "logit_temp", 1.0) != 1.0:
+                raise ValueError("--dagg_distance cos_temp does not use tau: leave --logit_temp at 1")
+            self.log_logit_scale = nn.Parameter(torch.tensor(math.log(10.0)))   # 1214 logging: per-head per-query logit range of the last training forward (detached tensor)
 
     def _setup_grad_ckpt(self):
         # no in-place ReLU anywhere in the backbone
@@ -429,6 +459,8 @@ class CNN_TRX(nn.Module):
         all_logits = torch.stack(all_logits, dim=-1)
         sample_logits = all_logits 
         sample_logits = torch.mean(sample_logits, dim=[-1])
+        if self.cos_temp:   # 1216: old repo stage1_model.py:369-370 (scale x head-averaged logits)
+            sample_logits = torch.exp(self.log_logit_scale) * sample_logits
 
         return_dict = {'logits': split_first_dim_linear(sample_logits, [NUM_SAMPLES, target_features.shape[0]])}
         return return_dict

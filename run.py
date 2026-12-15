@@ -13,11 +13,24 @@ from torch.utils.tensorboard import SummaryWriter
 import torchvision
 import video_reader
 import random 
+import math   # 1216
 
 
 def main():
     learner = Learner()
     learner.run()
+
+
+def cosine_lr_lambda(warmup_iters, total_iters):
+    """1216: verbatim from the old repo (~/Documents/work/trx run.py:241-251, exp/1128-recipe-grid). t = number of scheduler.step() calls."""
+    def f(t):
+        if warmup_iters > 0 and t < warmup_iters:
+            return t / warmup_iters
+        if t >= total_iters:
+            return 0.0
+        span = max(1, total_iters - warmup_iters)
+        return 0.5 * (1.0 + math.cos(math.pi * (t - warmup_iters) / span))
+    return f
 
 
 class Learner:
@@ -52,9 +65,19 @@ class Learner:
             self.optimizer = torch.optim.Adam(self.model.parameters(), lr=self.args.learning_rate)
         elif self.args.opt == "sgd":
             self.optimizer = torch.optim.SGD(self.model.parameters(), lr=self.args.learning_rate)
+        # 1216 --momentum / --weight_decay (old repo run.py:338-348): only when one is non-zero; all parameters, no param groups.
+        _mom, _wd = float(getattr(self.args, "momentum", 0.0) or 0.0), float(getattr(self.args, "weight_decay", 0.0) or 0.0)
+        if (_mom != 0.0 or _wd != 0.0) and self.args.opt == "sgd":
+            self.optimizer = torch.optim.SGD(self.model.parameters(), lr=self.args.learning_rate, momentum=_mom, weight_decay=_wd)
         self.test_accuracies = TestAccuracies(self.test_set)
         
         self.scheduler = MultiStepLR(self.optimizer, milestones=self.args.sch, gamma=0.1)
+        # 1216 --lr_sched cosine (old repo run.py:241-251, 359-366): LambdaLR stepped once per training task (iteration);
+        # warmup t/warmup, then 0.5(1+cos(pi (t-warmup)/(total-warmup))), 0 for t >= total; total = --sched_total (default -i).
+        if getattr(self.args, "lr_sched", "const") == "cosine":
+            from torch.optim.lr_scheduler import LambdaLR
+            _total = self.args.sched_total if getattr(self.args, "sched_total", None) else self.args.training_iterations
+            self.scheduler = LambdaLR(self.optimizer, lr_lambda=cosine_lr_lambda(int(self.args.warmup), _total))
         
         self.start_iteration = 0
         if self.args.resume_from_checkpoint:
@@ -82,7 +105,13 @@ class Learner:
         parser = argparse.ArgumentParser()
 
         parser.add_argument("--dataset", choices=["ssv2", "kinetics", "hmdb", "ucf"], default="ssv2", help="Dataset to use.")
-        parser.add_argument("--learning_rate", "-lr", type=float, default=0.001, help="Learning rate.")
+        parser.add_argument("--learning_rate", "-lr", "--lr", type=float, default=0.001, help="Learning rate. (1216: also --lr)")
+        parser.add_argument("--momentum", type=float, default=0.0, help="1216: SGD momentum (old repo recipe 0.9). Default 0 = unchanged.")
+        parser.add_argument("--weight_decay", type=float, default=0.0, help="1216: SGD weight decay on all parameters (old repo recipe 5e-4). Default 0 = unchanged.")
+        parser.add_argument("--lr_sched", choices=["const", "cosine"], default="const", help="1216: const = unchanged (MultiStepLR with --sch); cosine = old repo LambdaLR (per training task).")
+        parser.add_argument("--warmup", type=int, default=0, help="1216: linear warmup length in training tasks for --lr_sched cosine (old repo 500).")
+        parser.add_argument("--sched_total", type=int, default=None, help="1216: cosine schedule length in training tasks (default -i). Old repo: 10000 (= its -i).")
+        parser.add_argument("--dagg_distance", choices=["l2_tau", "cos_temp"], default="l2_tau", help="1216: --delayed_agg distance: l2_tau = -d^2/tau (unchanged); cos_temp = old repo cosine (1 - cos) Hausdorff, logits x learnable exp(log s), s init 10, tau unused.")
         parser.add_argument("--tasks_per_batch", type=int, default=16, help="Number of tasks between parameter optimizations.")
         parser.add_argument("--checkpoint_dir", "-c", default=None, help="Directory to save checkpoint to.")
         parser.add_argument("--test_model_path", "-m", default=None, help="Path to model to load and test.")
