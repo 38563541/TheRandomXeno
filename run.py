@@ -14,6 +14,7 @@ import torchvision
 import video_reader
 import random 
 import math   # 1216
+import time   # 1217
 
 
 def main():
@@ -42,6 +43,8 @@ class Learner:
             torch.manual_seed(self.args.seed)
             torch.cuda.manual_seed_all(self.args.seed)
 
+        if getattr(self.args, "deterministic", False):   # 1217
+            torch.backends.cudnn.deterministic = True; torch.backends.cudnn.benchmark = False
         self.checkpoint_dir, self.logfile, self.checkpoint_path_validation, self.checkpoint_path_final \
             = get_log_files(self.args.checkpoint_dir, self.args.resume_from_checkpoint, False)
 
@@ -57,6 +60,8 @@ class Learner:
 
         self.vd = video_reader.VideoDataset(self.args)
         self.video_loader = torch.utils.data.DataLoader(self.vd, batch_size=1, num_workers=self.args.num_workers)
+        if getattr(self.args, "val_every", 0) > 0:   # 1217: separate loader over the same dataset object for validation (no RNG use at construction)
+            self.val_loader = torch.utils.data.DataLoader(self.vd, batch_size=1, num_workers=self.args.num_workers)
         
         self.loss = loss
         self.accuracy_fn = aggregate_accuracy
@@ -111,6 +116,10 @@ class Learner:
         parser.add_argument("--lr_sched", choices=["const", "cosine"], default="const", help="1216: const = unchanged (MultiStepLR with --sch); cosine = old repo LambdaLR (per training task).")
         parser.add_argument("--warmup", type=int, default=0, help="1216: linear warmup length in training tasks for --lr_sched cosine (old repo 500).")
         parser.add_argument("--sched_total", type=int, default=None, help="1216: cosine schedule length in training tasks (default -i). Old repo: 10000 (= its -i).")
+        parser.add_argument("--deterministic", default=False, action="store_true", help="1217: cudnn.deterministic=True, benchmark=False (for the U2 equivalence runs). Default off.")
+        parser.add_argument("--val_every", type=int, default=0, help="1217: evaluate on the val classes (vallist) every N training tasks. Default 0 = off.")
+        parser.add_argument("--val_tasks", type=int, default=2000, help="1217: number of val tasks per evaluation.")
+        parser.add_argument("--val_seed", type=int, default=10001, help="1217: fixed seed for the val episodes.")
         parser.add_argument("--dagg_distance", choices=["l2_tau", "cos_temp"], default="l2_tau", help="1216: --delayed_agg distance: l2_tau = -d^2/tau (unchanged); cos_temp = old repo cosine (1 - cos) Hausdorff, logits x learnable exp(log s), s init 10, tau unused.")
         parser.add_argument("--tasks_per_batch", type=int, default=16, help="Number of tasks between parameter optimizations.")
         parser.add_argument("--checkpoint_dir", "-c", default=None, help="Directory to save checkpoint to.")
@@ -238,10 +247,15 @@ class Learner:
                                 iteration + 1, total_iterations, hr_n, [round(x, 5) for x in (hr_sum / hr_n).tolist()],
                                 '' if not getattr(self.args, "head_scale_ema", False) else '; head_scale s_h = {}'.format([round(x, 5) for x in self.model.head_scale.tolist()])))
                             hr_sum, hr_n = None, 0
+                        if getattr(self.args, "val_every", 0) > 0 and getattr(self.model, "cos_temp", False):   # 1217: temperature trajectory
+                            print_and_log(self.logfile, 'LogitScale [{}/{}]: {:.5f}'.format(iteration + 1, total_iterations, torch.exp(self.model.log_logit_scale.detach()).item()))
 
                     if ((iteration + 1) % self.args.save_freq == 0) and (iteration + 1) != total_iterations:
                         self.save_checkpoint(iteration + 1)
 
+
+                    if getattr(self.args, "val_every", 0) > 0 and (iteration + 1) % self.args.val_every == 0:   # 1217: before the test at the same iteration
+                        self.validate(iteration + 1, total_iterations)
 
                     if ((iteration + 1) in self.args.test_iters) and (iteration + 1) != total_iterations:
                         accuracy_dict = self.test(session)
@@ -265,6 +279,30 @@ class Learner:
         task_loss.backward(retain_graph=False)
 
         return task_loss, task_accuracy
+
+    def validate(self, it, total):
+        """1217 --val_every: evaluate --val_tasks tasks from the val classes (vallist). The val episodes come from a fixed seed
+        (--val_seed) applied right before the val iterator is created (the iterator draws its worker seed from the main-process
+        torch RNG), so every evaluation sees the same tasks. All RNG states (torch CPU, all CUDA devices, python, numpy) are saved
+        before and restored after; model.eval() + no_grad; the training iterator is not touched."""
+        st = (torch.get_rng_state(), torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None, random.getstate(), np.random.get_state())
+        random.seed(self.args.val_seed); np.random.seed(self.args.val_seed); torch.manual_seed(self.args.val_seed)
+        if torch.cuda.is_available(): torch.cuda.manual_seed_all(self.args.val_seed)
+        was_training = self.model.training
+        self.model.eval(); self.vd.train = False; self.vd.eval_split = "val"; acc = []; t0 = time.time()
+        try:
+            with torch.no_grad():
+                for n, task_dict in enumerate(self.val_loader):
+                    if n >= self.args.val_tasks: break
+                    ci, ti, cl, tl, _, _ = self.prepare_task(task_dict)
+                    acc.append(self.accuracy_fn(self.model(ci, cl, ti)["logits"], tl).item())
+        finally:
+            self.vd.train = True; self.vd.eval_split = "test"; self.model.train(was_training)
+            torch.set_rng_state(st[0])
+            if st[1] is not None: torch.cuda.set_rng_state_all(st[1])
+            random.setstate(st[2]); np.random.set_state(st[3])
+        a = np.array(acc)
+        print_and_log(self.logfile, "Val [{}/{}]: {:.4f} +/- {:.4f} ({} tasks, val_seed {}, {:.0f} s)".format(it, total, a.mean() * 100.0, 196.0 * a.std() / np.sqrt(len(a)), len(a), self.args.val_seed, time.time() - t0))
 
     def test(self, session):
         self.model.eval()

@@ -71,6 +71,10 @@ class VideoDataset(torch.utils.data.Dataset):
 
         self.train_split = Split()
         self.test_split = Split()
+        # 1217 --val_every > 0: also load vallist (10 val classes) into val_split; eval_split selects test/val when train is False
+        self.use_val = getattr(args, "val_every", 0) > 0
+        self.val_split = Split()
+        self.eval_split = "test"
 
         self.setup_transforms()
         # 1215 --query_aug / --norm_meanstd (default off). query_aug uses a PRIVATE random.Random per DataLoader worker (created lazily
@@ -193,17 +197,21 @@ class VideoDataset(torch.utils.data.Dataset):
                 get_train_split = True
             elif split in self.train_test_lists["test"]:
                 get_train_split = False
+            elif self.use_val and split in self.train_test_lists["val"]:   # 1217
+                return self.val_split
             else:
                 return None
         if get_train_split:
             return self.train_split
+        elif split is None and self.use_val and self.eval_split == "val":   # 1217
+            return self.val_split
         else:
             return self.test_split
     
     """ load the paths of all videos in the train and test splits. """ 
     def _select_fold(self):
         lists = {}
-        for name in ["train", "test"]:
+        for name in (["train", "test", "val"] if self.use_val else ["train", "test"]):
             fname = "{}list{:02d}.txt".format(name, self.args.split)
             f = os.path.join(self.annotation_path, fname)
             selected_files = []
