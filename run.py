@@ -148,6 +148,7 @@ class Learner:
         parser.add_argument("--debug_loader", default=False, action="store_true", help="Load 1 vid per class for debugging")
         parser.add_argument("--split", type=int, default=7, help="Dataset split.")
         parser.add_argument('--sch', nargs='+', type=int, help='iters to drop learning rate', default=[1000000])
+        parser.add_argument("--hybrid_rel", default=False, action="store_true", help="1208/1224: B4 hybrid relation (intra encoder block + true_hyrsm inter) per head; TRX head: on values, --delayed_agg (pooled): on embeddings. Default off.")
         parser.add_argument("--delayed_agg", default=False, action="store_true", help="1207: B1 head (no prototype aggregation; bidirectional mean-Hausdorff over the pooled support tuples) per cardinality. Default off.")
         parser.add_argument("--delayed_agg_pure", default=False, action="store_true", help="1207b: TRX head (same k/v linear, norm_k) without attention/prototype; pooled support value tuples, bidirectional mean-Hausdorff. Default off.")
         parser.add_argument("--logit_temp", type=float, default=1.0, help="1207b: logit = -distance / logit_temp for --delayed_agg / --delayed_agg_pure (1211: also --trx_norm_v). Default 1 = unchanged.")
