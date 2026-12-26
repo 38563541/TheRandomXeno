@@ -27,7 +27,12 @@ gpu_idle(){ [ "$(nvidia-smi --query-compute-apps=pid --format=csv,noheader | wc 
 fits(){ local est=$1 name=$2; local end=$(( $(date +%s) + est ))
   if [ $end -gt $DEADLINE ]; then say "DEADLINE: $name not started (estimated end $(date -d @$end '+%m-%d %H:%M') > 12-30 06:00; estimate ${est}s)"; prog "$name：因時限未跑（預估結束 $(date -d @$end '+%m-%d %H:%M') > 12-30 06:00，預估 ${est} s）"; return 1; fi
   say "$name estimated end $(date -d @$end '+%m-%d %H:%M') (estimate ${est}s)"; return 0; }
-pre(){ until gpu_idle; do sleep 30; done; [ -f logs/stage_1227.STOP ] && { say "STOP file -> stop"; prog "STOP 檔 -> driver 停止"; exit 0; }; }
+pre(){ local w=0   # standing rule: GPU busy -> re-check every 10 min, at most 2 h, then stop and report
+  until gpu_idle; do
+    [ $w -ge 7200 ] && { say "GPU busy for 2 h before the next job -> driver stops"; prog "**GPU 連續 2 h 被占用 → driver 停止**（$(nvidia-smi --query-compute-apps=pid,process_name --format=csv,noheader | tr '\n' ' ')）"; exit 3; }
+    [ $w -eq 0 ] && say "GPU busy before the next job: $(nvidia-smi --query-compute-apps=pid,process_name --format=csv,noheader | tr '\n' ' ') -> re-check every 10 min (max 2 h)"
+    sleep 600; w=$(( w + 600 )); done
+  [ -f logs/stage_1227.STOP ] && { say "STOP file -> stop"; prog "STOP 檔 -> driver 停止"; exit 0; }; }
 watch(){ local P=$1 name=$2 dt_=${3:-30}; PK=0; MN=999999
   while kill -0 $P 2>/dev/null; do v_=$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits); [ "$v_" -gt "$PK" ] && PK=$v_
     a_=$(free -m | awk '/Mem:/{print $7}'); [ "$a_" -lt "$MN" ] && MN=$a_
@@ -84,7 +89,7 @@ say "driver 1227 start (TRX $(git rev-parse --short HEAD) on $(git rev-parse --a
 while [ "$WAITPID" -gt 0 ] && kill -0 $WAITPID 2>/dev/null; do sleep 30; done
 if [ -f logs/stage_1224.STOP ]; then mv logs/stage_1224.STOP logs/stage_1224.STOP.used_1227_$(date +%m%d%H%M%S); say "1224 driver gone; logs/stage_1224.STOP renamed"; fi
 prog "1224 driver 結束；stage_1224.STOP 已改名收起；1227 driver 開始"
-until gpu_idle; do sleep 30; done
+pre
 [ -f $N/ram_flag.STOP ] && mv $N/ram_flag.STOP $N/ram_flag.STOP.used_$(date +%m%d%H%M%S)
 setsid nohup $N/ram_flag.sh >/dev/null 2>&1 < /dev/null &
 trap 'touch $N/ram_flag.STOP' EXIT
