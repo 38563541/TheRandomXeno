@@ -107,6 +107,9 @@ class TemporalCrossTransformer(nn.Module):
             class_scores = class_scores.reshape(n_queries, self.tuples_len, -1)
             class_scores = [self.class_softmax(class_scores[i]) for i in range(n_queries)]
             class_scores = torch.cat(class_scores)
+            if getattr(self.args, "trx_hard_attn", False):   # 1230b: forward one-hot of the max weight, backward = softmax gradient
+                hard = torch.nn.functional.one_hot(class_scores.argmax(dim=-1), class_scores.shape[-1]).to(class_scores.dtype)
+                class_scores = hard + class_scores - class_scores.detach()
             class_scores = class_scores.reshape(n_queries, self.tuples_len, -1, self.tuples_len)
             class_scores = class_scores.permute(0,2,1,3)
             
@@ -197,6 +200,41 @@ def pool_hausdorff_cosine(q_set, s_set):
     return 0.5 * (d_q2s + d_s2q)
 
 
+def pick_mean_hausdorff(q_set, s_pre, norm, s_post=None, force_general=False):
+    """1230b --dagg_pick: q_set (nq, Tq, d) post-LayerNorm query tuples; s_pre (K, Ts, d) the class's pre-LayerNorm support tuples.
+    Q->S: for each query tuple, in EACH support video the nearest tuple (squared L2 after LayerNorm, as the model's matching); the K picked
+    pre-LayerNorm tuples are averaged (where position_mean averages) -> LayerNorm -> squared L2 to the query tuple; mean over the Tq query tuples.
+    S->Q: per support video, each of its tuples to the nearest query tuple, mean within the video, then mean over the K videos.
+    0.5 * (Q->S + S->Q) as pool_hausdorff_bidirectional (same scale). Indices carry no gradient; the picked features do.
+    K = 1: the Q->S value is read from the same distance matrix (min), S->Q is the same expression and (s_post given) the post-LayerNorm
+    support tuples are the position_mean class tuples themselves -> identical to position_mean (forward and backward)."""
+    nq, Tq, d = q_set.shape; K, Ts, _ = s_pre.shape
+    if K == 1 and s_post is not None and not force_general:   # the general formula below reduces to this exactly when K = 1 (picked = the nearest tuple)
+        return pool_hausdorff_bidirectional(q_set, s_post, chunk_s=64)
+    if s_post is None or K > 1: s_post = norm(s_pre)
+    q_norm = (q_set ** 2).sum(dim=-1, keepdim=True)
+    q_flat = q_set.reshape(nq * Tq, d); q_flat_t = q_flat.t(); q_flat_norm = (q_flat ** 2).sum(dim=-1).view(1, -1)
+    picks, s2q = [], []
+    for k in range(K):
+        s_k = s_post[k]
+        s_norm = (s_k ** 2).sum(dim=-1).view(1, 1, -1)
+        dist2 = (q_norm + s_norm - 2.0 * torch.matmul(q_set, s_k.t())).clamp(min=0)            # (nq, Tq, Ts)
+        if K == 1:
+            q2s = torch.minimum(torch.full((nq, Tq), float("inf"), device=q_set.device, dtype=q_set.dtype), dist2.min(dim=-1).values).mean(dim=-1)
+        picks.append(dist2.argmin(dim=-1))                                                         # (nq, Tq), no gradient
+        sn = (s_k ** 2).sum(dim=-1).view(-1, 1)
+        d_sq = (sn + q_flat_norm - 2.0 * torch.matmul(s_k, q_flat_t)).clamp(min=0).view(Ts, nq, Tq)
+        ms = torch.full((nq, Ts), float("inf"), device=q_set.device, dtype=q_set.dtype)            # written into a buffer then reduced, exactly as
+        ms[:, 0:Ts] = d_sq.min(dim=-1).values.t()                                                  # pool_hausdorff_bidirectional (same reduction order)
+        s2q.append(ms.mean(dim=-1))                                                                # (nq,)
+    if K > 1:
+        m = torch.stack([s_pre[k][picks[k]] for k in range(K)], 0).mean(0)                         # (nq, Tq, d) pre-LayerNorm
+        m = norm(m)
+        q2s = (q_norm.squeeze(-1) + (m ** 2).sum(-1) - 2.0 * (q_set * m).sum(-1)).clamp(min=0).mean(dim=-1)
+    s2q = torch.stack(s2q, 0).mean(0)
+    return 0.5 * (q2s + s2q)
+
+
 class DelayedAggTRX(nn.Module):
     """1207: the "B1" head of TheRandomXeno (models/stage1_model.py TRXSetMatching at 91cd128, config
     b1_backbone_1shot.yaml: matching=bidirectional, set_aggregation=pool), ported without prototype aggregation.
@@ -250,8 +288,16 @@ class DelayedAggTRX(nn.Module):
             class_means = torch.stack([torch.index_select(s_pre, 0, TemporalCrossTransformer._extract_class_indices(support_labels, c)).mean(0)
                                        for c in unique_labels], 0)
             class_tuples = self.norm(class_means)
+        pick = getattr(self.args, "dagg_pick", False)   # 1230b
+        if pick and not (posmean and getattr(self.args, "dagg_distance", "l2_tau") != "cos_temp"):
+            raise ValueError("--dagg_pick needs --dagg_pool position_mean with the l2 distance")
         for label_idx, c in enumerate(unique_labels):
             idx = TemporalCrossTransformer._extract_class_indices(support_labels, c)
+            if pick:   # 1230b pick-then-average
+                dist = pick_mean_hausdorff(q_set, torch.index_select(s_pre, 0, idx), self.norm, s_post=class_tuples[label_idx:label_idx + 1])
+                tau = getattr(self.args, "logit_temp", 1.0)
+                all_distances_tensor[:, c.long()] = -dist if tau == 1.0 else -dist / tau
+                continue
             if posmean:
                 class_s = class_tuples[label_idx:label_idx + 1]   # (1, T, D): the class's T position-mean tuples
             else:

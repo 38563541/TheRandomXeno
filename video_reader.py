@@ -254,11 +254,14 @@ class VideoDataset(torch.utils.data.Dataset):
                 return i
     
     """Gets a single video sequence. Handles sampling if there are more frames than specified. """
-    def get_seq(self, label, idx=-1):
+    def get_seq(self, label, idx=-1, crop_rng=None):
         c = self.get_train_or_test_db()
         paths, vid_id = c.get_rand_vid(label, idx) 
         n_frames = len(paths)
-        if n_frames == self.args.seq_len:
+        if crop_rng is not None:   # 1230b --support_crop_r (test, support only): random contiguous interval of length r * n_frames, 8 frames evenly inside
+            L = max(1, int(round(self.args.support_crop_r * n_frames))); st = crop_rng.randint(0, n_frames - L)
+            idxs = [int(f) for f in np.linspace(st, st + L - 1, num=self.seq_len)]
+        elif n_frames == self.args.seq_len:
             idxs = [int(f) for f in range(n_frames)]
         else:
             if self.train:
@@ -324,8 +327,11 @@ class VideoDataset(torch.utils.data.Dataset):
             n_total = c.get_num_videos_for_class(bc)
             idxs = random.sample([i for i in range(n_total)], self.args.shot + n_queries)
 
-            for idx in idxs[0:self.args.shot]:
-                vid, vid_id = self.get_seq(bc, idx)
+            for si, idx in enumerate(idxs[0:self.args.shot]):
+                cr = None
+                if (not self.train) and getattr(self.args, "support_crop_r", 1.0) != 1.0:   # 1230b: private RNG per (seed, task index, support slot)
+                    cr = random.Random(1000003 * self.args.support_crop_seed + 7919 * index + 101 * bl + si)
+                vid, vid_id = self.get_seq(bc, idx, crop_rng=cr)
                 support_set.append(vid)
                 support_labels.append(bl)
             for idx in idxs[self.args.shot:]:
