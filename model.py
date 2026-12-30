@@ -107,6 +107,8 @@ class TemporalCrossTransformer(nn.Module):
             class_scores = class_scores.reshape(n_queries, self.tuples_len, -1)
             class_scores = [self.class_softmax(class_scores[i]) for i in range(n_queries)]
             class_scores = torch.cat(class_scores)
+            if getattr(self.args, "trx_uniform_attn", False):   # 1231 inference check: uniform weights over the class's K*T support tuples
+                class_scores = torch.full_like(class_scores, 1.0 / class_scores.shape[-1])
             if getattr(self.args, "trx_hard_attn", False):   # 1230b: forward one-hot of the max weight, backward = softmax gradient
                 hard = torch.nn.functional.one_hot(class_scores.argmax(dim=-1), class_scores.shape[-1]).to(class_scores.dtype)
                 class_scores = hard + class_scores - class_scores.detach()
@@ -235,6 +237,28 @@ def pick_mean_hausdorff(q_set, s_pre, norm, s_post=None, force_general=False):
     return 0.5 * (q2s + s2q)
 
 
+def q2s_hausdorff_bidirectional(q_set, s_set, chunk_s=64):
+    """1231 --dagg_one_way (l2): the query->support term of pool_hausdorff_bidirectional (same code), weight 1: mean_q min_s ||q - s||^2."""
+    nq, Tq, d = q_set.shape
+    s_flat = s_set.reshape(-1, d); S = s_flat.shape[0]
+    min_dist_q = torch.full((nq, Tq), float("inf"), device=q_set.device, dtype=q_set.dtype)
+    q_norm = (q_set ** 2).sum(dim=-1, keepdim=True)
+    for start in range(0, S, chunk_s):
+        end = min(start + chunk_s, S); s_chunk = s_flat[start:end]
+        s_norm = (s_chunk ** 2).sum(dim=-1).view(1, 1, -1)
+        dist2 = (q_norm + s_norm - 2.0 * torch.matmul(q_set, s_chunk.t())).clamp(min=0)
+        min_dist_q = torch.minimum(min_dist_q, dist2.min(dim=-1).values)
+    return min_dist_q.mean(dim=-1)
+
+
+def q2s_hausdorff_cosine(q_set, s_set):
+    """1231 --dagg_one_way (cos_temp): the query->support term of pool_hausdorff_cosine (same code), weight 1: mean_q min_s clamp(1 - cos, 0, 2)."""
+    nq, Tq, d = q_set.shape
+    s_flat = s_set.reshape(-1, d)
+    qn = torch.nn.functional.normalize(q_set, dim=-1); sn = torch.nn.functional.normalize(s_flat, dim=-1)
+    return (1.0 - torch.matmul(qn, sn.t())).clamp(min=0.0, max=2.0).min(dim=-1).values.mean(dim=-1)
+
+
 class DelayedAggTRX(nn.Module):
     """1207: the "B1" head of TheRandomXeno (models/stage1_model.py TRXSetMatching at 91cd128, config
     b1_backbone_1shot.yaml: matching=bidirectional, set_aggregation=pool), ported without prototype aggregation.
@@ -279,8 +303,15 @@ class DelayedAggTRX(nn.Module):
         posmean = getattr(self.args, "dagg_pool", "pooled") == "position_mean"
         if posmean:
             s_pre = self._embed_tuples(support_set)   # 1213: pre-LayerNorm support tuples (same dropout/RNG use as the pooled path)
+        elif getattr(self.args, "dagg_support_mean", False):
+            s_pre_m = self._embed_tuples(support_set)   # 1231 merged: pre-LayerNorm support tuples (same PE / dropout use as _make_tuple_set)
         else:
             s_set = self._make_tuple_set(support_set)
+        merged = getattr(self.args, "dagg_support_mean", False); one_way = getattr(self.args, "dagg_one_way", False)
+        if merged and (posmean or getattr(self.args, "dagg_pool", "pooled") != "pooled" or getattr(self.args, "dagg_pick", False)):
+            raise ValueError("--dagg_support_mean applies to the pooled --delayed_agg path")
+        if one_way and (getattr(self.args, "dagg_pool", "pooled") == "per_video_mean" or getattr(self.args, "dagg_pick", False)):
+            raise ValueError("--dagg_one_way is not defined for per_video_mean")
         all_distances_tensor = torch.zeros(q_set.shape[0], self.args.way, device=q_set.device, dtype=q_set.dtype)
         if posmean:
             # 1213 --dagg_pool position_mean: per class, mean over its K videos at each tuple position (pre-LayerNorm) -> (T, D); the class
@@ -301,12 +332,16 @@ class DelayedAggTRX(nn.Module):
             if posmean:
                 class_s = class_tuples[label_idx:label_idx + 1]   # (1, T, D): the class's T position-mean tuples
             else:
-                class_s = torch.index_select(s_set, 0, idx)
+                if merged:   # 1231: the class's K*T support tuples averaged (pre-LayerNorm) into one vector, then LayerNorm -> (1, 1, D)
+                    sm = torch.index_select(s_pre_m, 0, idx)
+                    class_s = self.norm(sm.reshape(1, -1, sm.shape[-1]).mean(dim=1, keepdim=True))
+                else:
+                    class_s = torch.index_select(s_set, 0, idx)
             if getattr(self.args, "dagg_distance", "l2_tau") == "cos_temp":   # 1216: cosine distance, logit = -d (scale applied in CNN_TRX)
                 if getattr(self.args, "dagg_pool", "pooled") == "per_video_mean":
                     dist = torch.stack([pool_hausdorff_cosine(q_set, class_s[k:k + 1]) for k in range(class_s.shape[0])], 0).mean(0)
                 else:
-                    dist = pool_hausdorff_cosine(q_set, class_s)
+                    dist = q2s_hausdorff_cosine(q_set, class_s) if one_way else pool_hausdorff_cosine(q_set, class_s)
                 all_distances_tensor[:, c.long()] = -dist
                 continue
             if getattr(self.args, "dagg_pool", "pooled") == "per_video_mean":
@@ -314,7 +349,8 @@ class DelayedAggTRX(nn.Module):
                 dist = torch.stack([pool_hausdorff_bidirectional(q_set, class_s[k:k + 1], chunk_s=self.support_chunk)
                                     for k in range(class_s.shape[0])], 0).mean(0)
             else:
-                dist = pool_hausdorff_bidirectional(q_set, class_s, chunk_s=self.support_chunk)
+                dist = (q2s_hausdorff_bidirectional(q_set, class_s, chunk_s=self.support_chunk) if one_way
+                        else pool_hausdorff_bidirectional(q_set, class_s, chunk_s=self.support_chunk))
             tau = getattr(self.args, "logit_temp", 1.0)
             all_distances_tensor[:, c.long()] = -dist if tau == 1.0 else -dist / tau   # 1207b: --logit_temp (1 = unchanged path)
         return {"logits": all_distances_tensor}
