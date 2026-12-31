@@ -284,6 +284,10 @@ class DelayedAggTRX(nn.Module):
         self.register_buffer("tuples", tuples, persistent=False)
         self.tuples_len = tuples.shape[0]
         self.support_chunk = 64
+        if getattr(self.args, "dagg_video_mean", False):   # 0101: created last, inside fork_rng -> the global CPU RNG after __init__ is unchanged
+            with torch.random.fork_rng(devices=[]):
+                torch.manual_seed(101)
+                self.vm_linear = nn.Linear(self.args.trans_linear_in_dim, self.args.trans_linear_out_dim)
 
     def _make_tuple_set(self, x):
         return self.norm(self._embed_tuples(x))
@@ -300,7 +304,24 @@ class DelayedAggTRX(nn.Module):
         feats = torch.stack(feats, dim=1)
         return self.embed_linear(feats)
 
+    def _video_mean_forward(self, support_set, support_labels, queries):
+        """0101 --dagg_video_mean: one vector per video (see run.py help). Dropout as the positional encoding's (same tensors, same order: queries
+        first, then support -> same dropout RNG use as the tuple path); no positional add, no tuples."""
+        if getattr(self.args, "dagg_distance", "l2_tau") != "cos_temp":
+            raise ValueError("--dagg_video_mean is defined with --dagg_distance cos_temp")
+        qv = self.norm(self.vm_linear(self.pe.dropout(queries).mean(dim=1)))            # (nq, D)
+        sf = self.pe.dropout(support_set).mean(dim=1)                                    # (ns, 2048) frame means
+        unique_labels = torch.unique(support_labels)
+        out = torch.zeros(qv.shape[0], self.args.way, device=qv.device, dtype=qv.dtype)
+        for c in unique_labels:
+            sv = self.norm(self.vm_linear(torch.index_select(sf, 0, TemporalCrossTransformer._extract_class_indices(support_labels, c)).mean(dim=0, keepdim=True)))
+            d = (1.0 - torch.nn.functional.cosine_similarity(qv, sv, dim=-1)).clamp(min=0.0, max=2.0)
+            out[:, c.long()] = -d
+        return {"logits": out}
+
     def forward(self, support_set, support_labels, queries):
+        if getattr(self.args, "dagg_video_mean", False):
+            return self._video_mean_forward(support_set, support_labels, queries)
         unique_labels = torch.unique(support_labels)
         q_set = self._make_tuple_set(queries)       # B1 order: queries first, then support
         posmean = getattr(self.args, "dagg_pool", "pooled") == "position_mean"
