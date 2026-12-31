@@ -2,7 +2,7 @@
 # 1231 補充 driver v2 (corrected: waits for the MAIN 1231 driver PID and for logs/1231b_resume.GO = user approval after the 12-31 11:58 incident; worktree trx_baseline_cd, exp/trxcos-1231 = exp/merge-1231 + --trx_cos_temp). Waits for PID $1 (the 1231 driver; it stops via STOP
 # before its step 4). Then: probe --trx_cos_temp -> step 3.5 (TRX 1-shot lr 1e-4 + --trx_cos_temp, s42/43/44, settings = 1227 A1-A3) -> step 4 (one-way,
 # s42/43/44, settings = our 1-shot lr 1e-4 runs; its probe passed in the 1231 driver: 9.279 GiB). GPU idle afterwards; 1230 is NOT released.
-# Rules as 1231 (RAM pause logs/1231c_RAM.PAUSE; STOP logs/stage_1231c.STOP; GPU busy 2 h -> stop).
+# Rules as 1231 (pre-job: main driver gone + GPU idle + RAM >= 2048 MiB; RAM pause logs/1231c_RAM.PAUSE (the old 1231b_RAM.PAUSE is not read); STOP logs/stage_1231c.STOP; GPU busy 2 h -> stop).
 cd "$(dirname "$0")/.."
 source ~/miniconda3/etc/profile.d/conda.sh; conda activate trx; export OMP_NUM_THREADS=4
 WAITPID=${1:-0}
@@ -13,10 +13,16 @@ VC=~/Documents/work/trx_baseline_vc; PL=~/Documents/work/trx_baseline_pl
 say(){ echo "$(date '+%F %T') $*" | tee -a $Q; }
 prog(){ echo "- $(date '+%m-%d %H:%M') $*" >> $REC; $SYNC > /dev/null 2>&1; }
 gpu_idle(){ [ "$(nvidia-smi --query-compute-apps=pid --format=csv,noheader | wc -l)" -eq 0 ]; }
-pre(){ local w=0
-  until gpu_idle; do
-    [ $w -ge 7200 ] && { say "GPU busy for 2 h -> driver stops"; prog "**GPU 連續 2 h 被占用 → driver 停止**"; exit 3; }
-    [ $w -eq 0 ] && say "GPU busy: $(nvidia-smi --query-compute-apps=pid,process_name --format=csv,noheader | tr '\n' ' ') -> re-check every 10 min (max 2 h)"
+pre(){ local w=0   # 1231 放行: before EVERY job wait until (1) the main 1231 driver ($WAITPID) is gone, (2) no compute process on the GPU,
+  # (3) host RAM available >= 2048 MiB; re-check every 10 min, stop after 2 h; never start a job while any condition fails.
+  while true; do
+    local why=""
+    [ "$WAITPID" -gt 0 ] && kill -0 $WAITPID 2>/dev/null && why="main 1231 driver $WAITPID still running"
+    gpu_idle || why="${why:+$why; }GPU busy: $(nvidia-smi --query-compute-apps=pid,process_name --format=csv,noheader | tr '\n' ' ')"
+    local a_; a_=$(free -m | awk '/Mem:/{print $7}'); [ "$a_" -lt 2048 ] && why="${why:+$why; }host RAM available $a_ MiB < 2048"
+    [ -z "$why" ] && break
+    [ $w -ge 7200 ] && { say "pre-job conditions not met for 2 h ($why) -> driver stops"; prog "**開始 job 前的條件 2 h 內都不符合（$why）→ driver 停止**"; exit 3; }
+    [ $w -eq 0 ] && say "waiting before the next job: $why (re-check every 10 min, max 2 h)"
     sleep 600; w=$(( w + 600 )); done
   [ -f logs/stage_1231c.STOP ] && { say "STOP file -> stop"; prog "STOP 檔 -> driver 停止"; exit 0; }; }
 watch(){ local P=$1 dt_=${2:-30}; PK=0; MN=999999
