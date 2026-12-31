@@ -84,7 +84,7 @@ class TemporalCrossTransformer(nn.Module):
         mh_queries_ks = self.norm_k(queries_ks)
         mh_support_set_vs = support_set_vs
         mh_queries_vs = queries_vs
-        if getattr(self.args, "trx_norm_v", False):   # 1211 --trx_norm_v: use the defined-but-unused norm_v on the values (support and query)
+        if getattr(self.args, "trx_norm_v", False) or getattr(self.args, "trx_cos_temp", False):   # 1211 --trx_norm_v (1231 --trx_cos_temp reuses it): norm_v on the values (support and query)
             mh_support_set_vs = self.norm_v(support_set_vs)
             mh_queries_vs = self.norm_v(queries_vs)
         
@@ -120,9 +120,12 @@ class TemporalCrossTransformer(nn.Module):
             query_prototype = torch.sum(query_prototype, dim=1)
             
             # calculate distances from queries to query-specific class prototypes
-            diff = mh_queries_vs - query_prototype
-            norm_sq = torch.norm(diff, dim=[-2,-1])**2
-            distance = torch.div(norm_sq, self.tuples_len)
+            if getattr(self.args, "trx_cos_temp", False):   # 1231: mean over the query tuples of clamp(1 - cos(query value tuple, prototype tuple), 0, 2)
+                distance = (1.0 - torch.nn.functional.cosine_similarity(mh_queries_vs, query_prototype, dim=-1)).clamp(min=0.0, max=2.0).mean(dim=-1)
+            else:
+                diff = mh_queries_vs - query_prototype
+                norm_sq = torch.norm(diff, dim=[-2,-1])**2
+                distance = torch.div(norm_sq, self.tuples_len)
             
             # multiply by -1 to get logits
             distance = distance * -1
@@ -455,6 +458,11 @@ class CNN_TRX(nn.Module):
             if getattr(self.args, "logit_temp", 1.0) != 1.0:
                 raise ValueError("--dagg_distance cos_temp does not use tau: leave --logit_temp at 1")
             self.log_logit_scale = nn.Parameter(torch.tensor(math.log(10.0)))   # 1214 logging: per-head per-query logit range of the last training forward (detached tensor)
+        if getattr(self.args, "trx_cos_temp", False):   # 1231: same learnable scale (log s, init 10, created last: no RNG use) on the head-averaged TRX logits
+            if getattr(self.args, "delayed_agg", False) or getattr(self.args, "delayed_agg_pure", False) or self.cos_temp:
+                raise ValueError("--trx_cos_temp applies to the TRX head only")
+            self.log_logit_scale = nn.Parameter(torch.tensor(math.log(10.0)))
+            self.cos_temp = True
 
     def _setup_grad_ckpt(self):
         # no in-place ReLU anywhere in the backbone
