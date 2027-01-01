@@ -3,6 +3,7 @@ from torchvision import datasets, transforms
 from PIL import Image
 import os
 import zipfile
+import zlib
 import io
 import numpy as np
 import random
@@ -14,6 +15,36 @@ from videotransforms.video_transforms import Compose, Resize, RandomCrop, Random
 from videotransforms.volume_transforms import ClipToTensor
 
 """Contains video frame paths and ground truth labels for a single split (e.g. train videos). """
+class DiskZip(object):
+    """0101d --zip_from_disk: read-only access to a ZIP_STORED zip without loading it. The directory is parsed once (parent process); each process opens
+    its own file on first use (never a handle inherited through fork), reads the member's bytes and checks its CRC."""
+    def __init__(self, path):
+        self.path, self._fh, self._pid = path, None, None
+        with zipfile.ZipFile(path) as z:
+            infos = z.infolist()
+            assert all(i.compress_type == zipfile.ZIP_STORED for i in infos), "--zip_from_disk needs a ZIP_STORED zip"
+            self._idx = {i.filename: (i.header_offset, i.file_size, i.CRC) for i in infos}
+
+    def namelist(self):
+        return list(self._idx)
+
+    def open(self, name, mode='r'):
+        off, size, crc = self._idx[name]
+        if self._pid != os.getpid():
+            self._fh, self._pid = open(self.path, 'rb', buffering=0), os.getpid()
+        fd = self._fh.fileno()
+        h = os.pread(fd, 30, off)
+        assert h[:4] == b'PK\x03\x04'
+        start, out = off + 30 + int.from_bytes(h[26:28], 'little') + int.from_bytes(h[28:30], 'little'), b''
+        while len(out) < size:
+            part = os.pread(fd, size - len(out), start + len(out))
+            if not part: break
+            out += part
+        if len(out) != size or zlib.crc32(out) != crc:
+            raise IOError("bad read: %s in %s" % (name, self.path))
+        return io.BytesIO(out)
+
+
 class DrawOnlyFlip(object):
     """0101c --train_no_flip: consumes the same random.random() draw as RandomHorizontalFlip (episodes / crops unchanged) but never flips."""
     def __call__(self, clip):
@@ -125,8 +156,11 @@ class VideoDataset(torch.utils.data.Dataset):
         if self.data_dir.endswith('.zip'):
             self.zip = True
             zip_fn = os.path.join(self.data_dir)
-            self.mem = open(zip_fn, 'rb').read()
-            self.zfile = zipfile.ZipFile(io.BytesIO(self.mem))
+            if getattr(self.args, "zip_from_disk", False):
+                self.zfile = DiskZip(zip_fn)   # 0101d
+            else:
+                self.mem = open(zip_fn, 'rb').read()
+                self.zfile = zipfile.ZipFile(io.BytesIO(self.mem))
         else:
             self.zip = False
 

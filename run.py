@@ -56,6 +56,8 @@ class Learner:
         gpu_device = 'cuda'
         self.device = torch.device(gpu_device if torch.cuda.is_available() else 'cpu')
         self.model = self.init_model()
+        if getattr(self.args, "reseed_after_init", False):   # 0101d: episodes independent of how much RNG the head's init used (ts 2 vs ts 2 3)
+            random.seed(self.args.seed); np.random.seed(self.args.seed); torch.default_generator.manual_seed(self.args.seed)
         self.train_set, self.validation_set, self.test_set = self.init_data()
 
         self.vd = video_reader.VideoDataset(self.args)
@@ -167,6 +169,9 @@ class Learner:
         parser.add_argument("--log_head_range", default=False, action="store_true", help="1214: log every print_freq tasks the mean per-query logit range of each head on the training batches (logging only).")
         parser.add_argument("--norm_meanstd", default=False, action="store_true", help="1215: normalise input clips with HyRSM mean 0.45 / std 0.225 (all clips, train and test). Default off.")
         parser.add_argument("--query_aug", default=False, action="store_true", help="1215: HyRSM query-only horizontal flip + ColorJitter on training queries, private RNG (episodes unchanged). Default off.")
+        parser.add_argument("--zip_from_disk", default=False, action="store_true", help="0101d: read JPEGs from the (ZIP_STORED) dataset zip on disk instead of loading the zip into RAM; every process opens its own file. Default off.")
+        parser.add_argument("--save_task_acc", default=False, action="store_true", help="0101d: save the per-task test accuracies to the checkpoint dir. Default off.")
+        parser.add_argument("--reseed_after_init", default=False, action="store_true", help="0101d: re-seed the CPU RNGs (python, numpy, torch) with --seed right after the model is built, so models whose heads use different amounts of RNG at init get the same episodes. Default off.")
         parser.add_argument("--query_aug_no_flip", default=False, action="store_true", help="0101c: --query_aug without its horizontal flip (ColorJitter kept). The flip's random draw is still consumed, so the jitter parameters equal the flag-off ones. Default off.")
         parser.add_argument("--train_no_flip", default=False, action="store_true", help="0101c: no RandomHorizontalFlip in the base TRX training transform (applied upstream to every training clip, also for SSv2). The draw is still consumed, so episodes and crops equal the flag-off ones. Default off.")
         parser.add_argument("--grad_ckpt",default=False, action="store_true", help="1202: gradient checkpointing of the ResNet (checkpoint_sequential, 8 segments). Default off.")
@@ -343,6 +348,8 @@ class Learner:
                 confidence = (196.0 * np.array(accuracies).std()) / np.sqrt(len(accuracies))
 
                 accuracy_dict[item] = {"accuracy": accuracy, "confidence": confidence}
+                if getattr(self.args, "save_task_acc", False):   # 0101d: per-task test accuracies (paired CIs between runs with equal episodes)
+                    np.save(os.path.join(self.checkpoint_dir, "test_task_acc_%d.npy" % len(accuracies)), np.array(accuracies))
                 self.video_loader.dataset.train = True
         self.model.train()
         
