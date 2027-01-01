@@ -109,7 +109,7 @@ class Learner:
     def parse_command_line(self):
         parser = argparse.ArgumentParser()
 
-        parser.add_argument("--dataset", choices=["ssv2", "kinetics", "hmdb", "ucf"], default="ssv2", help="Dataset to use.")
+        parser.add_argument("--dataset", choices=["ssv2", "ssv2small", "kinetics", "hmdb", "ucf"], default="ssv2", help="Dataset to use.")
         parser.add_argument("--learning_rate", "-lr", "--lr", type=float, default=0.001, help="Learning rate. (1216: also --lr)")
         parser.add_argument("--momentum", type=float, default=0.0, help="1216: SGD momentum (old repo recipe 0.9). Default 0 = unchanged.")
         parser.add_argument("--weight_decay", type=float, default=0.0, help="1216: SGD weight decay on all parameters (old repo recipe 5e-4). Default 0 = unchanged.")
@@ -167,6 +167,8 @@ class Learner:
         parser.add_argument("--log_head_range", default=False, action="store_true", help="1214: log every print_freq tasks the mean per-query logit range of each head on the training batches (logging only).")
         parser.add_argument("--norm_meanstd", default=False, action="store_true", help="1215: normalise input clips with HyRSM mean 0.45 / std 0.225 (all clips, train and test). Default off.")
         parser.add_argument("--query_aug", default=False, action="store_true", help="1215: HyRSM query-only horizontal flip + ColorJitter on training queries, private RNG (episodes unchanged). Default off.")
+        parser.add_argument("--query_aug_no_flip", default=False, action="store_true", help="0101c: --query_aug without its horizontal flip (ColorJitter kept). The flip's random draw is still consumed, so the jitter parameters equal the flag-off ones. Default off.")
+        parser.add_argument("--train_no_flip", default=False, action="store_true", help="0101c: no RandomHorizontalFlip in the base TRX training transform (applied upstream to every training clip, also for SSv2). The draw is still consumed, so episodes and crops equal the flag-off ones. Default off.")
         parser.add_argument("--grad_ckpt",default=False, action="store_true", help="1202: gradient checkpointing of the ResNet (checkpoint_sequential, 8 segments). Default off.")
 
         args = parser.parse_args()
@@ -204,6 +206,9 @@ class Learner:
         if args.dataset == "ssv2":
             args.traintestlist = os.path.join(args.scratch, "video_datasets/splits/somethingsomethingv2TrainTestlist")
             args.path = os.path.join(args.scratch, "video_datasets/data/somethingsomethingv2_256x256q5_7l8.zip")
+        elif args.dataset == "ssv2small":   # 0101c: SSv2-Small (CMN split, use --split 3)
+            args.traintestlist = os.path.expanduser("~/trx_data/ssv2/trx/splits")
+            args.path = os.path.expanduser("~/trx_data/ssv2/trx/ssv2small_256q5_fps10.zip")
         elif args.dataset == "kinetics":
             args.traintestlist = os.path.join(args.scratch, "video_datasets/splits/kineticsTrainTestlist")
             args.path = os.path.join(args.scratch, "video_datasets/data/kinetics_256q5_1.zip")

@@ -297,11 +297,11 @@ def adjust_hue(img, hue_factor):
     return img_hue_adj
 
 
-def query_aug(clip_tchw, rng, jitter):
+def query_aug(clip_tchw, rng, jitter, flip=True):
     """1215: HyRSM query augmentation on one clip (T, C, H, W) in [0, 1]: horizontal flip (p 0.5) then ColorJitter (HyRSM order:
     ToTensorVideo -> RandomHorizontalFlipVideo -> resized crop -> ColorJitter). HyRSM works on (C, T, H, W)."""
     clip = clip_tchw.permute(1, 0, 2, 3)
-    if rng.random() < 0.5:
+    if rng.random() < 0.5 and flip:   # 0101c: flip=False keeps the draw (jitter parameters unchanged) but never flips
         clip = clip.flip(-1)
     clip = jitter(clip)
     return clip.permute(1, 0, 2, 3).contiguous()

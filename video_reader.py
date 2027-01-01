@@ -14,6 +14,13 @@ from videotransforms.video_transforms import Compose, Resize, RandomCrop, Random
 from videotransforms.volume_transforms import ClipToTensor
 
 """Contains video frame paths and ground truth labels for a single split (e.g. train videos). """
+class DrawOnlyFlip(object):
+    """0101c --train_no_flip: consumes the same random.random() draw as RandomHorizontalFlip (episodes / crops unchanged) but never flips."""
+    def __call__(self, clip):
+        random.random()
+        return clip
+
+
 class Split():
     def __init__(self):
         self.gt_a_list = []
@@ -99,7 +106,10 @@ class VideoDataset(torch.utils.data.Dataset):
         else:
             print("img size transforms not setup")
             exit(1)
-        video_transform_list.append(RandomHorizontalFlip())
+        if getattr(self.args, "train_no_flip", False):
+            video_transform_list.append(DrawOnlyFlip())   # 0101c: consumes the same draw, never flips
+        else:
+            video_transform_list.append(RandomHorizontalFlip())
         video_transform_list.append(RandomCrop(self.img_size))
 
         video_test_list.append(CenterCrop(self.img_size))
@@ -348,7 +358,7 @@ class VideoDataset(torch.utils.data.Dataset):
                 self._qa_jitter = hyrsm_aug.ColorJitter(brightness=0.5, contrast=0.5, saturation=0.5, hue=0.25, grayscale=0.3, consistent=True,
                                                         shuffle=True, gray_first=True, is_split=False, rng=self._qa_rng)
                 assert self._qa_jitter.consistent and not self._qa_jitter.is_split   # the only paths that avoid the global RNGs
-            target_set = [hyrsm_aug.query_aug(v, self._qa_rng, self._qa_jitter) for v in target_set]
+            target_set = [hyrsm_aug.query_aug(v, self._qa_rng, self._qa_jitter, flip=not getattr(self.args, "query_aug_no_flip", False)) for v in target_set]
         if self.norm_meanstd:   # 1215: HyRSM NormalizeVideo mean 0.45 / std 0.225 (HyRSM configs/pool/base.yaml:59-60), all clips, train and test
             support_set = [(v - 0.45) / 0.225 for v in support_set]
             target_set = [(v - 0.45) / 0.225 for v in target_set]
